@@ -1,0 +1,213 @@
+---
+# Monitoring stack:
+#   - node_exporter on all 5 nodes (hardware metrics on :9100)
+#   - Prometheus on host  (scrapes all node_exporters + itself, :9090)
+#   - Grafana on host     (visualises everything, :3000)
+
+# --- node_exporter on every node ---
+- name: Install node_exporter on all cluster nodes
+  hosts: cluster
+  become: true
+  vars:
+    node_exporter_version: "1.8.2"
+    node_exporter_user: "node_exporter"
+    node_exporter_bin: "/usr/local/bin/node_exporter"
+    node_exporter_archive: "node_exporter-{{ node_exporter_version }}.linux-amd64.tar.gz"
+    node_exporter_url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/{{ node_exporter_archive }}"
+
+  tasks:
+    - name: Create node_exporter user
+      ansible.builtin.user:
+        name: "{{ node_exporter_user }}"
+        system: true
+        shell: /sbin/nologin
+        create_home: false
+
+    - name: Check if node_exporter already installed
+      ansible.builtin.stat:
+        path: "{{ node_exporter_bin }}"
+      register: ne_installed
+
+    - name: Download node_exporter
+      ansible.builtin.get_url:
+        url: "{{ node_exporter_url }}"
+        dest: "/tmp/{{ node_exporter_archive }}"
+        mode: '0644'
+      when: not ne_installed.stat.exists
+
+    - name: Extract node_exporter
+      ansible.builtin.unarchive:
+        src: "/tmp/{{ node_exporter_archive }}"
+        dest: /tmp/
+        remote_src: true
+      when: not ne_installed.stat.exists
+
+    - name: Install node_exporter binary
+      ansible.builtin.copy:
+        src: "/tmp/node_exporter-{{ node_exporter_version }}.linux-amd64/node_exporter"
+        dest: "{{ node_exporter_bin }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0755'
+      when: not ne_installed.stat.exists
+
+    - name: Install node_exporter systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/node_exporter.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Prometheus Node Exporter
+          After=network.target
+
+          [Service]
+          User={{ node_exporter_user }}
+          ExecStart={{ node_exporter_bin }}
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start node_exporter
+      ansible.builtin.systemd:
+        name: node_exporter
+        state: started
+        enabled: true
+        daemon_reload: true
+
+
+# --- Prometheus + Grafana on host ---
+- name: Install Prometheus and Grafana on host
+  hosts: cnc
+  become: true
+  vars:
+    prometheus_version: "2.55.1"
+    prometheus_user: "prometheus"
+    prometheus_dir: "/opt/prometheus"
+    prometheus_data_dir: "/var/lib/prometheus"
+    prometheus_archive: "prometheus-{{ prometheus_version }}.linux-amd64.tar.gz"
+    prometheus_url: "https://github.com/prometheus/prometheus/releases/download/v{{ prometheus_version }}/{{ prometheus_archive }}"
+
+  tasks:
+    # -- Prometheus --
+    - name: Create prometheus user
+      ansible.builtin.user:
+        name: "{{ prometheus_user }}"
+        system: true
+        shell: /sbin/nologin
+        create_home: false
+
+    - name: Create Prometheus directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ prometheus_user }}"
+        group: "{{ prometheus_user }}"
+        mode: '0755'
+      loop:
+        - "{{ prometheus_dir }}"
+        - "{{ prometheus_data_dir }}"
+
+    - name: Check if Prometheus already installed
+      ansible.builtin.stat:
+        path: "{{ prometheus_dir }}/prometheus"
+      register: prom_installed
+
+    - name: Download Prometheus
+      ansible.builtin.get_url:
+        url: "{{ prometheus_url }}"
+        dest: "/tmp/{{ prometheus_archive }}"
+        mode: '0644'
+      when: not prom_installed.stat.exists
+
+    - name: Extract Prometheus
+      ansible.builtin.unarchive:
+        src: "/tmp/{{ prometheus_archive }}"
+        dest: "{{ prometheus_dir }}"
+        remote_src: true
+        extra_opts: ["--strip-components=1"]
+        owner: "{{ prometheus_user }}"
+        group: "{{ prometheus_user }}"
+      when: not prom_installed.stat.exists
+
+    - name: Write prometheus.yml scrape config
+      ansible.builtin.copy:
+        dest: "{{ prometheus_dir }}/prometheus.yml"
+        owner: "{{ prometheus_user }}"
+        group: "{{ prometheus_user }}"
+        mode: '0644'
+        content: |
+          global:
+            scrape_interval: 15s
+            evaluation_interval: 15s
+
+          scrape_configs:
+            - job_name: 'prometheus'
+              static_configs:
+                - targets: ['localhost:9090']
+
+            - job_name: 'node_exporter'
+              static_configs:
+                - targets:
+          {% for h in groups['all'] %}
+                    - '{{ hostvars[h].ansible_host }}:9100'
+          {% endfor %}
+                  labels:
+                    cluster: 'dog-breed-pipeline'
+      notify: restart prometheus
+
+    - name: Install prometheus systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/prometheus.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Prometheus
+          After=network.target
+
+          [Service]
+          User={{ prometheus_user }}
+          ExecStart={{ prometheus_dir }}/prometheus \
+            --config.file={{ prometheus_dir }}/prometheus.yml \
+            --storage.tsdb.path={{ prometheus_data_dir }} \
+            --web.listen-address=0.0.0.0:9090
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start prometheus
+      ansible.builtin.systemd:
+        name: prometheus
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    # -- Grafana --
+    - name: Add Grafana yum repository
+      ansible.builtin.yum_repository:
+        name: grafana
+        description: Grafana OSS
+        baseurl: https://rpm.grafana.com
+        gpgcheck: true
+        gpgkey: https://rpm.grafana.com/gpg.key
+        enabled: true
+
+    - name: Install Grafana
+      ansible.builtin.dnf:
+        name: grafana
+        state: present
+
+    - name: Enable and start Grafana
+      ansible.builtin.systemd:
+        name: grafana-server
+        state: started
+        enabled: true
+        daemon_reload: true
+
+  handlers:
+    - name: restart prometheus
+      ansible.builtin.systemd:
+        name: prometheus
+        state: restarted

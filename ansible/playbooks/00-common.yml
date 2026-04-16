@@ -1,0 +1,71 @@
+---
+# Base setup for all 5 nodes: hostnames, /etc/hosts, packages, firewall, Java
+- name: Common base configuration
+  hosts: all
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Set hostname from inventory name
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Populate /etc/hosts with all cluster nodes
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} ANSIBLE MANAGED - cluster hosts"
+        block: |
+          {% for h in groups['all'] %}
+          {{ hostvars[h].ansible_host }} {{ h }}
+          {% endfor %}
+
+    - name: Upgrade all packages
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+      async: 1200
+      poll: 30
+
+    - name: Install base packages
+      ansible.builtin.dnf:
+        name:
+          - python3
+          - python3-pip
+          - git
+          - wget
+          - curl
+          - rsync
+          - tar
+          - unzip
+          - vim
+          - htop
+          - tmux
+          - java-17-openjdk-headless
+          - firewalld
+        state: present
+
+    - name: Reload systemd to pick up newly installed units
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Ensure firewalld is running
+      ansible.builtin.systemd:
+        name: firewalld.service
+        state: started
+        enabled: true
+
+    - name: Open internal cluster traffic (trust the internal network)
+      ansible.posix.firewalld:
+        source: 10.134.12.0/24
+        zone: trusted
+        permanent: true
+        immediate: true
+        state: enabled
+
+    - name: Set JAVA_HOME globally
+      ansible.builtin.copy:
+        dest: /etc/profile.d/java.sh
+        content: |
+          export JAVA_HOME=/usr/lib/jvm/jre-17-openjdk
+          export PATH=$JAVA_HOME/bin:$PATH
+        mode: '0644'

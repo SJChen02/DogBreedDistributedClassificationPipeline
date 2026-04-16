@@ -1,0 +1,38 @@
+# Terraform state (sensitive + machine-specific)
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+
+# Terraform working directory (providers, plugins, cache)
+.terraform/
+.terraform.lock.hcl
+
+# Optional: Terraform variables (often contain secrets)
+*.tfvars
+*.tfvars.json
+
+# Kaggle API credentials
+kaggle.json
+
+# Kubernetes / Rancher config (contains tokens)
+kubeconfig*
+sl-p02*
+
+# Ansible retry files
+*.retry
+
+# SSH keys (important!)
+*.pem
+*.key
+*.pub
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Logs
+*.log
+
+# Dataset (very important for you)
+*.zip
+dataset/

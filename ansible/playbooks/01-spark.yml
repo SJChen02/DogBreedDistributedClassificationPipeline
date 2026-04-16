@@ -1,0 +1,186 @@
+---
+# Install Spark on all nodes, configure master on cnc, workers on workers group.
+# Spark is installed to /opt/spark on every node; the same binary runs in
+# master or worker mode depending on which systemd unit we enable.
+
+- name: Install Spark on all cluster nodes
+  hosts: cluster
+  become: true
+  vars:
+    spark_version: "3.5.1"
+    hadoop_version: "3"
+    spark_home: "/opt/spark"
+    spark_user: "spark"
+    spark_archive: "spark-{{ spark_version }}-bin-hadoop{{ hadoop_version }}.tgz"
+    spark_url: "https://archive.apache.org/dist/spark/spark-{{ spark_version }}/{{ spark_archive }}"
+
+  tasks:
+    - name: Create spark system user
+      ansible.builtin.user:
+        name: "{{ spark_user }}"
+        system: true
+        shell: /bin/bash
+        home: "{{ spark_home }}"
+        create_home: false
+
+    - name: Check if Spark already extracted
+      ansible.builtin.stat:
+        path: "{{ spark_home }}/bin/spark-submit"
+      register: spark_installed
+
+    - name: Download Spark archive
+      ansible.builtin.get_url:
+        url: "{{ spark_url }}"
+        dest: "/tmp/{{ spark_archive }}"
+        mode: '0644'
+      when: not spark_installed.stat.exists
+
+    - name: Create Spark install dir
+      ansible.builtin.file:
+        path: "{{ spark_home }}"
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_user }}"
+        mode: '0755'
+
+    - name: Extract Spark
+      ansible.builtin.unarchive:
+        src: "/tmp/{{ spark_archive }}"
+        dest: "{{ spark_home }}"
+        remote_src: true
+        extra_opts: ["--strip-components=1"]
+        owner: "{{ spark_user }}"
+        group: "{{ spark_user }}"
+      when: not spark_installed.stat.exists
+
+    - name: Set SPARK_HOME globally
+      ansible.builtin.copy:
+        dest: /etc/profile.d/spark.sh
+        mode: '0644'
+        content: |
+          export SPARK_HOME={{ spark_home }}
+          export PATH=$SPARK_HOME/bin:$SPARK_HOME/sbin:$PATH
+
+    - name: Create Spark log and work directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_user }}"
+        mode: '0755'
+      loop:
+        - "{{ spark_home }}/logs"
+        - "{{ spark_home }}/work"
+
+    - name: Configure spark-env.sh
+      ansible.builtin.copy:
+        dest: "{{ spark_home }}/conf/spark-env.sh"
+        owner: "{{ spark_user }}"
+        group: "{{ spark_user }}"
+        mode: '0755'
+        content: |
+          #!/usr/bin/env bash
+          export JAVA_HOME=/usr/lib/jvm/jre-17-openjdk
+          export SPARK_MASTER_HOST={{ hostvars['host'].ansible_host }}
+          export SPARK_LOG_DIR={{ spark_home }}/logs
+          export SPARK_WORKER_DIR={{ spark_home }}/work
+
+    - name: Configure spark-defaults.conf
+      ansible.builtin.copy:
+        dest: "{{ spark_home }}/conf/spark-defaults.conf"
+        owner: "{{ spark_user }}"
+        group: "{{ spark_user }}"
+        mode: '0644'
+        content: |
+          spark.master             spark://{{ hostvars['host'].ansible_host }}:7077
+          spark.eventLog.enabled   true
+          spark.eventLog.dir       {{ spark_home }}/logs
+          spark.serializer         org.apache.spark.serializer.KryoSerializer
+
+    - name: Write workers file (used by Spark's start-all helper)
+      ansible.builtin.copy:
+        dest: "{{ spark_home }}/conf/workers"
+        owner: "{{ spark_user }}"
+        group: "{{ spark_user }}"
+        mode: '0644'
+        content: |
+          {% for h in groups['workers'] %}
+          {{ hostvars[h].ansible_host }}
+          {% endfor %}
+
+
+# --- Master-only service on the host ---
+- name: Configure Spark master on host
+  hosts: cnc
+  become: true
+  vars:
+    spark_home: "/opt/spark"
+    spark_user: "spark"
+
+  tasks:
+    - name: Install spark-master systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/spark-master.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Apache Spark Master
+          After=network.target
+
+          [Service]
+          Type=forking
+          User={{ spark_user }}
+          Environment=JAVA_HOME=/usr/lib/jvm/jre-17-openjdk
+          Environment=SPARK_HOME={{ spark_home }}
+          ExecStart={{ spark_home }}/sbin/start-master.sh
+          ExecStop={{ spark_home }}/sbin/stop-master.sh
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start spark-master
+      ansible.builtin.systemd:
+        name: spark-master
+        state: started
+        enabled: true
+        daemon_reload: true
+
+
+# --- Worker-only service on the workers ---
+- name: Configure Spark workers
+  hosts: workers
+  become: true
+  vars:
+    spark_home: "/opt/spark"
+    spark_user: "spark"
+    spark_master_host: "{{ hostvars['host'].ansible_host }}"
+
+  tasks:
+    - name: Install spark-worker systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/spark-worker.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Apache Spark Worker
+          After=network.target
+
+          [Service]
+          Type=forking
+          User={{ spark_user }}
+          Environment=JAVA_HOME=/usr/lib/jvm/jre-17-openjdk
+          Environment=SPARK_HOME={{ spark_home }}
+          ExecStart={{ spark_home }}/sbin/start-worker.sh spark://{{ spark_master_host }}:7077
+          ExecStop={{ spark_home }}/sbin/stop-worker.sh
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start spark-worker
+      ansible.builtin.systemd:
+        name: spark-worker
+        state: started
+        enabled: true
+        daemon_reload: true
