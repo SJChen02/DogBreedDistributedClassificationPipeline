@@ -1,0 +1,20 @@
+# Example inputs - FULL dataset run (no limit).
+#
+# Use this for a full-dataset run. The pipeline will enumerate every image
+# under dataset_root, spin up ~300 Spark partitions across 4 workers, and
+# export all per-image records. Runtime depends on the selected model.
+#
+# For a smaller smoke test that exercises the same workflow, use
+# inputs.smoke.yml instead - only the `limit` field differs.
+#
+# Run with:
+#   cwltool --outdir /opt/eda2cw/cwl/outputs \
+#           /opt/eda2cw/cwl/workflows/workflow.cwl \
+#           /opt/eda2cw/cwl/workflows/inputs.example.yml
+
+dataset_name: dogs-world
+model_name: vit_h_14_imagenet1k_swag_e2e_v1
+dataset_url: https://www.kaggle.com/datasets/lextoumbourou/dogs-world
+notes: "CWL end-to-end run (full dataset)"
+dataset_root: /opt/datasets/lextoumbourou_dogs-world
+export_format: csv

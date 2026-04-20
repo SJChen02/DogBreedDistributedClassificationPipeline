@@ -36,3 +36,6 @@ __pycache__/
 # Dataset (very important for you)
 *.zip
 dataset/
+
+# Postgres password cache (ansible lookup generates this on the controller)
+/tmp/eda2cw_pg_password

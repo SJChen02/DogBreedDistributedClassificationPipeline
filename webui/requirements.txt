@@ -1,0 +1,9 @@
+# Flask web UI for the dog-breed pipeline - pinned versions.
+#
+# Added to /opt/eda2cw-venv by 08-host-app-venv.yml alongside the existing
+# pyspark + psycopg2 for DB writes. Kept minimal - we deliberately do NOT
+# pull in Flask-WTF / Flask-Login / Flask-SQLAlchemy etc.
+flask==3.0.3
+gunicorn==22.0.0
+pyyaml==6.0.2
+# psycopg2-binary already installed by 08-host-app-venv.yml

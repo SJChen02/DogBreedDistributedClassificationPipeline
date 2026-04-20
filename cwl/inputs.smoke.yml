@@ -1,0 +1,22 @@
+# Example inputs - 100-image smoke test.
+#
+# Exercises the full CWL DAG end-to-end (create_job -> prepare_manifest ->
+# import_manifest -> inference -> export_results) but caps manifest size at
+# 100 images via prepare_manifest.py's --limit flag.
+#
+# Purpose: validate the CWL plumbing (typed inputs, File-passing between
+# steps, wrapper scripts, spark-submit env, DB writes, export glob) without
+# paying the full capacity-test cost.
+#
+# Run with:
+#   cwltool --outdir /opt/eda2cw/cwl/outputs \
+#           /opt/eda2cw/cwl/workflows/workflow.cwl \
+#           /opt/eda2cw/cwl/workflows/inputs.smoke.yml
+
+dataset_name: dogs-world
+model_name: vit_h_14_imagenet1k_swag_e2e_v1
+dataset_url: https://www.kaggle.com/datasets/lextoumbourou/dogs-world
+notes: "CWL smoke test (100 images)"
+dataset_root: /opt/datasets/lextoumbourou_dogs-world
+export_format: csv
+limit: 100

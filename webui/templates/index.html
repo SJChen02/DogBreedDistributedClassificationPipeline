@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}Submit a run - EDA2CW{% endblock %}
+{% block content %}
+
+<h2>Submit a pipeline run</h2>
+
+{% if banner %}
+  <div class="banner banner-{{ banner.level }}">{{ banner.text }}</div>
+{% endif %}
+
+{% if latest_job %}
+<section class="card">
+  <h3>Latest job</h3>
+  <dl class="meta">
+    <dt>Job</dt>      <dd>{{ latest_job.job_id }}</dd>
+    <dt>Dataset</dt>  <dd>{{ latest_job.dataset_name }}</dd>
+    <dt>Status</dt>   <dd><span class="pill pill-{{ latest_job.status }}">{{ latest_job.status }}</span></dd>
+    <dt>Model</dt>    <dd>{{ format_model_label(latest_job.model_name) }}</dd>
+    <dt>Finished</dt> <dd>{{ latest_job.finished_at or '-' }}</dd>
+  </dl>
+  <div class="action-row">
+    <a href="{{ url_for('status', job_id=latest_job.job_id) }}" class="download-btn">View results</a>
+    {% if latest_job.results_csv_path %}
+      <a href="{{ url_for('download', job_id=latest_job.job_id) }}" class="download-btn secondary-btn">Download CSV</a>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+
+<form method="post" action="{{ url_for('submit') }}" class="submit-form">
+  <label>
+    Dataset name
+    <input type="text" name="dataset_name" value="{{ form.dataset_name }}" required
+           pattern="[a-zA-Z0-9._\-]+">
+    {% if errors.dataset_name %}<span class="err">{{ errors.dataset_name }}</span>{% endif %}
+    <small>Used both as the dataset label in the UI and the staged directory name under /opt/datasets/&lt;dataset_name&gt;.</small>
+  </label>
+
+  <label>
+    Dataset URL
+    <input type="url" name="dataset_url" value="{{ form.dataset_url }}" required>
+    {% if errors.dataset_url %}<span class="err">{{ errors.dataset_url }}</span>{% endif %}
+  </label>
+
+  <label>
+    Model
+    <select name="model_name" required>
+      {% for key, spec in model_choices.items() %}
+        <option value="{{ key }}" {% if form.model_name == key %}selected{% endif %}>
+          {{ spec.display_name }} ({{ spec.display_weights }})
+        </option>
+      {% endfor %}
+    </select>
+    {% if errors.model_name %}<span class="err">{{ errors.model_name }}</span>{% endif %}
+    <small>Switches the pretrained classifier used by the inference step.</small>
+  </label>
+
+  <label>
+    Notes (optional)
+    <input type="text" name="notes" value="{{ form.notes }}">
+  </label>
+
+  <label>
+    Limit (optional - cap number of images for a smoke test)
+    <input type="number" name="limit" value="{{ form.limit }}" min="1">
+    {% if errors.limit %}<span class="err">{{ errors.limit }}</span>{% endif %}
+    <small>Leave blank for a full-dataset run.</small>
+  </label>
+
+  <button type="submit">Start pipeline</button>
+</form>
+
+{% endblock %}
+
+{% block footer_model %}Using model: {{ format_model_label(form.model_name) }}{% endblock %}

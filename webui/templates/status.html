@@ -1,0 +1,133 @@
+{% extends "base.html" %}
+{% block title %}Job {{ job.job_id }} - {{ job.dataset_name }}{% endblock %}
+{% block content %}
+
+<h2>Job {{ job.job_id }} - {{ job.dataset_name }}</h2>
+
+<section class="card">
+  <dl class="meta">
+    <dt>Status</dt>         <dd><span id="status-pill" class="pill pill-{{ job.status }}">{{ job.status }}</span></dd>
+    <dt>Dataset URL</dt>    <dd><a href="{{ job.dataset_url }}" target="_blank" rel="noopener noreferrer">{{ job.dataset_url }}</a></dd>
+    <dt>Model</dt>          <dd>{{ format_model_label(job.model_name) }}</dd>
+    {% if job.notes %}<dt>Notes</dt><dd>{{ job.notes }}</dd>{% endif %}
+  </dl>
+</section>
+
+<section class="card">
+  <h3>Progress</h3>
+  <div class="progress-wrap">
+    <progress id="progress" value="0" max="100"></progress>
+    <span id="progress-text">-</span>
+  </div>
+</section>
+
+<section class="card">
+  <h3>Timing</h3>
+  <dl class="meta">
+    <dt>Created</dt>   <dd id="t-created">{{ job.created_at }}</dd>
+    <dt>Started</dt>   <dd id="t-started">{{ job.started_at or '-' }}</dd>
+    <dt>Finished</dt>  <dd id="t-finished">{{ job.finished_at or '-' }}</dd>
+    <dt>Elapsed</dt>   <dd id="t-elapsed">-</dd>
+  </dl>
+</section>
+
+<section class="card" id="download-card" hidden>
+  <h3>Results</h3>
+  <p id="download-msg">Preparing export...</p>
+  <a id="download-link" href="{{ url_for('download', job_id=job.job_id) }}" class="download-btn">
+    Download CSV
+  </a>
+</section>
+
+<section class="card error-card" id="error-card" hidden>
+  <h3>Error</h3>
+  <p id="error-msg"></p>
+  <details>
+    <summary>Log tail (last 50 lines)</summary>
+    <pre id="log-tail"></pre>
+  </details>
+  <a href="{{ url_for('index') }}" class="download-btn">Retry</a>
+</section>
+
+<script>
+const jobId = {{ job.job_id }};
+const endpoint = `/api/status/${jobId}`;
+const downloadStateKey = `eda2cw-download-triggered-${jobId}`;
+
+function fmt(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  return d.toLocaleString();
+}
+
+function fmtElapsed(seconds) {
+  if (!seconds) return '-';
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  return h > 0 ? `${h}h ${m}m ${s}s` : m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+async function refresh() {
+  let r;
+  try { r = await fetch(endpoint); }
+  catch (e) { return; }
+  if (!r.ok) return;
+  const d = await r.json();
+
+  const pill = document.getElementById('status-pill');
+  pill.textContent = d.status;
+  pill.className = 'pill pill-' + d.status;
+
+  document.getElementById('progress').value = d.progress_pct;
+  document.getElementById('progress').max = 100;
+  const suffix = d.failed ? ` (${d.failed} failed)` : '';
+  document.getElementById('progress-text').textContent =
+    `${d.processed} / ${d.total} (${d.progress_pct.toFixed(1)}%)${suffix}`;
+
+  document.getElementById('t-created').textContent = fmt(d.created_at);
+  document.getElementById('t-started').textContent = fmt(d.started_at);
+  document.getElementById('t-finished').textContent = fmt(d.finished_at);
+  document.getElementById('t-elapsed').textContent = fmtElapsed(d.elapsed_s);
+
+  const downloadCard = document.getElementById('download-card');
+  const downloadMsg = document.getElementById('download-msg');
+  const downloadLink = document.getElementById('download-link');
+  const errorCard = document.getElementById('error-card');
+
+  if (d.status === 'completed') {
+    downloadCard.hidden = false;
+
+    if (d.results_csv_path) {
+      downloadMsg.textContent = 'Results are ready. If the download does not start automatically, use the button below.';
+      downloadLink.hidden = false;
+
+      if (sessionStorage.getItem(downloadStateKey) !== '1') {
+        sessionStorage.setItem(downloadStateKey, '1');
+        downloadLink.click();
+      }
+    } else {
+      downloadMsg.textContent = 'Inference is complete. Waiting for the export step to finish writing the CSV...';
+      downloadLink.hidden = true;
+    }
+  }
+
+  if (d.status === 'failed') {
+    errorCard.hidden = false;
+    document.getElementById('error-msg').textContent =
+      d.error_message || '(no error message recorded)';
+    document.getElementById('log-tail').textContent = d.log_tail || '(log not available)';
+  }
+
+  if (d.status === 'failed' || (d.status === 'completed' && d.results_csv_path)) {
+    clearInterval(timer);
+  }
+}
+
+const timer = setInterval(refresh, 3000);
+refresh();
+</script>
+
+{% endblock %}
+
+{% block footer_model %}Using model: {{ format_model_label(job.model_name) }}{% endblock %}
