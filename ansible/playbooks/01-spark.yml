@@ -33,6 +33,8 @@
         url: "{{ spark_url }}"
         dest: "/tmp/{{ spark_archive }}"
         mode: '0644'
+      async: 1800
+      poll: 30
       when: not spark_installed.stat.exists
 
     - name: Create Spark install dir
@@ -61,7 +63,7 @@
           export SPARK_HOME={{ spark_home }}
           export PATH=$SPARK_HOME/bin:$SPARK_HOME/sbin:$PATH
 
-    - name: Create Spark log and work directories
+    - name: Create Spark daemon log and work directories
       ansible.builtin.file:
         path: "{{ item }}"
         state: directory
@@ -71,6 +73,19 @@
       loop:
         - "{{ spark_home }}/logs"
         - "{{ spark_home }}/work"
+
+    # Event logs are written by whoever submits a Spark job (e.g. almalinux),
+    # NOT by the spark daemon user. Putting them in /opt/spark/logs — which
+    # is spark:spark 0755 — causes "Permission denied" on the first
+    # spark-submit from any user other than spark. Separate dir, sticky
+    # bit like /tmp so each submitter can only remove their own event files.
+    - name: Create shared event-log directory (1777, any submitter can write)
+      ansible.builtin.file:
+        path: /var/log/spark-events
+        state: directory
+        owner: "{{ spark_user }}"
+        group: "{{ spark_user }}"
+        mode: '1777'
 
     - name: Configure spark-env.sh
       ansible.builtin.copy:
@@ -94,7 +109,7 @@
         content: |
           spark.master             spark://{{ hostvars['host'].ansible_host }}:7077
           spark.eventLog.enabled   true
-          spark.eventLog.dir       {{ spark_home }}/logs
+          spark.eventLog.dir       file:/var/log/spark-events
           spark.serializer         org.apache.spark.serializer.KryoSerializer
 
     - name: Write workers file (used by Spark's start-all helper)

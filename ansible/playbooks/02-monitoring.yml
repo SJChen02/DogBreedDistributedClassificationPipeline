@@ -206,8 +206,101 @@
         enabled: true
         daemon_reload: true
 
+    # -- Grafana anonymous read-only access --
+    # Lets the Flask UI's "Monitoring" link open Grafana with zero friction.
+    # Anyone who reaches the web UI (over ssh tunnel or UCL VPN) has already
+    # demonstrated host-reach permission; re-authenticating at Grafana adds a
+    # login prompt with no security benefit in this deployment. Viewers get
+    # dashboards, edits still require admin login.
+    - name: Enable anonymous Viewer access in grafana.ini
+      community.general.ini_file:
+        path: /etc/grafana/grafana.ini
+        section: "auth.anonymous"
+        option: "{{ item.option }}"
+        value: "{{ item.value }}"
+        owner: root
+        group: grafana
+        mode: '0640'
+      loop:
+        - { option: enabled,    value: "true" }
+        - { option: org_name,   value: "Main Org." }
+        - { option: org_role,   value: "Viewer" }
+      notify: restart grafana
+
+    # -- Grafana provisioning (datasource + Node Exporter Full dashboard) --
+    # Codifies what used to be manual UI setup: after re-provisioning the
+    # host from scratch, Grafana comes up with Prometheus wired in and the
+    # Node Exporter Full dashboard (ID 1860) visible under "Provisioned".
+    # The Prometheus TSDB at /var/lib/prometheus is never touched — scrape
+    # history from prior runs is preserved across re-runs of this playbook.
+    - name: Ensure Grafana provisioning dirs exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: grafana
+        group: grafana
+        mode: '0755'
+      loop:
+        - /etc/grafana/provisioning/datasources
+        - /etc/grafana/provisioning/dashboards
+        - /var/lib/grafana/dashboards
+
+    - name: Provision Prometheus datasource
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/grafana/prometheus-datasource.yaml"
+        dest: /etc/grafana/provisioning/datasources/prometheus.yaml
+        owner: root
+        group: grafana
+        mode: '0640'
+      notify: restart grafana
+
+    - name: Provision dashboard provider
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/grafana/dashboard-provider.yaml"
+        dest: /etc/grafana/provisioning/dashboards/default.yaml
+        owner: root
+        group: grafana
+        mode: '0640'
+      notify: restart grafana
+
+    # Dashboard 1860 (Node Exporter Full) — ~200 panels, covers CPU/RAM/
+    # disk/net/load per instance. Downloaded once; on re-runs the stat
+    # guard keeps it idempotent so we don't refetch on every provision.
+    - name: Check if Node Exporter Full dashboard already provisioned
+      ansible.builtin.stat:
+        path: /var/lib/grafana/dashboards/node-exporter-full.json
+      register: neef_dash
+
+    - name: Download Node Exporter Full dashboard (Grafana.com ID 1860)
+      ansible.builtin.get_url:
+        url: https://grafana.com/api/dashboards/1860/revisions/latest/download
+        dest: /var/lib/grafana/dashboards/node-exporter-full.json
+        owner: grafana
+        group: grafana
+        mode: '0644'
+      when: not neef_dash.stat.exists
+      notify: restart grafana
+
+    # The raw 1860 JSON references its datasource as the template variable
+    # ${DS_PROMETHEUS}. That resolves at import-time via the UI wizard, but
+    # filesystem-provisioned dashboards get no wizard — so we swap it for
+    # the literal datasource name ("Prometheus") before grafana-server loads
+    # it. Idempotent: only runs on the initial download.
+    - name: Rewrite ${DS_PROMETHEUS} placeholder to datasource name
+      ansible.builtin.replace:
+        path: /var/lib/grafana/dashboards/node-exporter-full.json
+        regexp: '\$\{DS_PROMETHEUS\}'
+        replace: 'Prometheus'
+      when: not neef_dash.stat.exists
+      notify: restart grafana
+
   handlers:
     - name: restart prometheus
       ansible.builtin.systemd:
         name: prometheus
+        state: restarted
+
+    - name: restart grafana
+      ansible.builtin.systemd:
+        name: grafana-server
         state: restarted

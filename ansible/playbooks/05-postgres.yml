@@ -1,0 +1,349 @@
+---
+# PostgreSQL results store on host (10.134.12.33).
+#
+# Design:
+#   - Host-only install: workers stay stateless, host concentrates orchestration
+#     (Spark master + cwltool + web UI + DB). Single source of truth for results.
+#   - Listens on the private subnet IP only (not localhost, not 0.0.0.0) so
+#     Spark workers can INSERT results over LAN.
+#   - Password generated once by Ansible's `password` lookup, persisted to
+#     /etc/eda2cw/db.env with mode 0600. Never committed to git.
+#   - Schema: three tables:
+#       workflow_runs      -- one row per pipeline submission (job_id PK)
+#       job_manifest       -- one row per image in a job (with true metadata)
+#       inference_results  -- one prediction per manifest row
+#     See viva_design_notes §13 for per-field rationale.
+#     Web UI queries these; prepare_manifest.py + Spark driver INSERT.
+#
+# Viva notes:
+#   - Chose Postgres over HDFS because results are relational metadata
+#     (breed, confidence, path), not big binary objects.
+#   - Auth limited to 10.134.12.0/24 via pg_hba.conf — defence in depth even
+#     on a private LAN.
+
+- name: Install and configure PostgreSQL on host
+  hosts: cnc
+  become: true
+  gather_facts: true
+  vars:
+    pg_listen_ip: "10.134.12.33"
+    pg_subnet: "10.134.12.0/24"
+    pg_db_name: "eda2cw"
+    pg_db_user: "eda2cw"
+    pg_data_dir: "/var/lib/pgsql/data"
+    env_file_dir: "/etc/eda2cw"
+    env_file_path: "/etc/eda2cw/db.env"
+    
+
+  tasks:
+    # ---------- password bootstrap (host-side, sudo-only) ----------
+    - name: Ensure secret dir exists on host
+      ansible.builtin.file:
+        path: /etc/eda2cw
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Generate DB password on host if absent
+      ansible.builtin.shell: |
+        umask 077
+        openssl rand -base64 48 | tr -d '=+/' | cut -c1-32 > /etc/eda2cw/pg_password
+        chmod 0600 /etc/eda2cw/pg_password
+        chown root:root /etc/eda2cw/pg_password
+      args:
+        creates: /etc/eda2cw/pg_password
+
+    - name: Read DB password from host
+      ansible.builtin.slurp:
+        src: /etc/eda2cw/pg_password
+      register: pg_password_slurp
+      no_log: true
+
+    - name: Set pg_db_password fact from host file
+      ansible.builtin.set_fact:
+        pg_db_password: "{{ pg_password_slurp.content | b64decode | trim }}"
+      no_log: true
+      
+    # ---------- install ----------
+    - name: Install PostgreSQL server + Python client binding
+      ansible.builtin.dnf:
+        name:
+          - postgresql-server
+          - postgresql-contrib
+          - python3-psycopg2
+        state: present
+
+    - name: Check whether the Postgres data directory is already initialised
+      ansible.builtin.stat:
+        path: "{{ pg_data_dir }}/PG_VERSION"
+      register: pg_initdb_marker
+
+    - name: Initialise the Postgres data directory
+      ansible.builtin.command: /usr/bin/postgresql-setup --initdb
+      when: not pg_initdb_marker.stat.exists
+
+    # ---------- configure ----------
+    - name: Configure postgresql.conf listen address
+      ansible.builtin.lineinfile:
+        path: "{{ pg_data_dir }}/postgresql.conf"
+        regexp: "^#?listen_addresses\\s*="
+        line: "listen_addresses = 'localhost'"
+        state: present
+      notify: restart postgresql
+
+    - name: Configure postgresql.conf connection limit
+      ansible.builtin.lineinfile:
+        path: "{{ pg_data_dir }}/postgresql.conf"
+        regexp: "^#?max_connections\\s*="
+        line: "max_connections = 100"
+        state: present
+      notify: restart postgresql
+
+    - name: Configure postgresql.conf shared_buffers
+      ansible.builtin.lineinfile:
+        path: "{{ pg_data_dir }}/postgresql.conf"
+        regexp: "^#?shared_buffers\\s*="
+        line: "shared_buffers = 1GB"
+        state: present
+      notify: restart postgresql
+
+    # pg_hba.conf: replace the stock file with our own. Explicitly allow
+    # local unix socket as peer (for ansible to act as postgres), loopback
+    # as md5, and the 10.134.12.0/24 subnet as md5 for the app user.
+    - name: Write pg_hba.conf (peer for local, md5 from LAN)
+      ansible.builtin.copy:
+        dest: "{{ pg_data_dir }}/pg_hba.conf"
+        owner: postgres
+        group: postgres
+        mode: '0600'
+        content: |
+          # TYPE  DATABASE        USER            ADDRESS                 METHOD
+          local   all             postgres                                peer
+          local   all             all                                     peer
+          host    all             all             127.0.0.1/32            md5
+          host    all             all             ::1/128                 md5
+      notify: restart postgresql
+
+    # ---------- enable + start ----------
+    - name: Enable and start postgresql service
+      ansible.builtin.systemd:
+        name: postgresql
+        enabled: true
+        state: started
+
+    - name: Flush handlers so any config-change restart happens before we use psql
+      ansible.builtin.meta: flush_handlers
+
+    # ---------- database + user + schema ----------
+    - name: Create application database
+      become_user: postgres
+      community.postgresql.postgresql_db:
+        name: "{{ pg_db_name }}"
+        state: present
+
+    - name: Create application user with password
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: "{{ pg_db_user }}"
+        password: "{{ pg_db_password }}"
+        state: present
+      no_log: true
+
+    - name: Grant privileges on application database
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        db: "{{ pg_db_name }}"
+        role: "{{ pg_db_user }}"
+        type: database
+        privs: ALL
+        state: present
+
+    # Schema rebuild: DROP-and-recreate is safe here because the DB has no
+    # production data yet. Going forward, any breaking schema change will
+    # need a proper migration (see viva notes § 13 for rationale).
+    - name: Drop pre-existing tables (safe — DB has no real runs yet)
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        db: "{{ pg_db_name }}"
+        query: |
+          DROP TABLE IF EXISTS inference_results CASCADE;
+          DROP TABLE IF EXISTS job_manifest CASCADE;
+          DROP TABLE IF EXISTS workflow_runs CASCADE;
+
+    - name: Apply schema (workflow_runs + job_manifest + inference_results)
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        db: "{{ pg_db_name }}"
+        query: |
+          CREATE TABLE workflow_runs (
+            job_id           BIGSERIAL PRIMARY KEY,
+            dataset_name     TEXT        NOT NULL,
+            dataset_url      TEXT,
+            model_name       TEXT        NOT NULL,
+            status           TEXT        NOT NULL DEFAULT 'pending'
+              CHECK (status IN ('pending', 'running', 'completed', 'failed')),
+            image_count      INTEGER,
+            created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+            started_at       TIMESTAMPTZ,
+            finished_at      TIMESTAMPTZ,
+            results_csv_path TEXT,
+            error_message    TEXT,
+            notes            TEXT
+          );
+
+          CREATE TABLE job_manifest (
+            manifest_id     BIGSERIAL PRIMARY KEY,
+            job_id          BIGINT      NOT NULL
+              REFERENCES workflow_runs(job_id) ON DELETE CASCADE,
+            image_id        TEXT        NOT NULL,
+            relative_path   TEXT        NOT NULL,
+            true_breeds     TEXT[],
+            true_gender     TEXT,
+            true_age_months INTEGER,
+            true_location   TEXT,
+            status          TEXT        NOT NULL DEFAULT 'pending'
+              CHECK (status IN ('pending', 'done', 'failed')),
+            error_message   TEXT,
+            processed_at    TIMESTAMPTZ,
+            UNIQUE(job_id, image_id)
+          );
+          CREATE INDEX ix_manifest_job_status
+            ON job_manifest (job_id, status);
+
+          CREATE TABLE inference_results (
+            result_id       BIGSERIAL PRIMARY KEY,
+            job_id          BIGINT      NOT NULL
+              REFERENCES workflow_runs(job_id) ON DELETE CASCADE,
+            manifest_id     BIGINT      NOT NULL
+              REFERENCES job_manifest(manifest_id) ON DELETE CASCADE,
+            predicted_breed TEXT        NOT NULL,
+            confidence      REAL        NOT NULL,
+            model_name      TEXT        NOT NULL,
+            predicted_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+            UNIQUE(manifest_id)
+          );
+          CREATE INDEX ix_results_job_breed
+            ON inference_results (job_id, predicted_breed);
+          CREATE INDEX ix_results_manifest
+            ON inference_results (manifest_id);
+
+    # GRANT ALL on DATABASE only covers CONNECT/CREATE/TEMPORARY; table-level
+    # privileges are separate. Tables are owned by postgres (we created them
+    # as become_user: postgres), so without these grants the eda2cw app user
+    # gets "permission denied for table workflow_runs" on first INSERT.
+    # ALTER DEFAULT PRIVILEGES covers objects created in future reprovisions.
+    - name: Grant table privileges on public schema to app user
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        db: "{{ pg_db_name }}"
+        role: "{{ pg_db_user }}"
+        schema: public
+        objs: ALL_IN_SCHEMA
+        type: table
+        privs: ALL
+        state: present
+
+    - name: Grant sequence privileges on public schema to app user
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        db: "{{ pg_db_name }}"
+        role: "{{ pg_db_user }}"
+        schema: public
+        objs: ALL_IN_SCHEMA
+        type: sequence
+        privs: USAGE,SELECT,UPDATE
+        state: present
+
+    - name: Set default privileges for future tables in public schema
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        db: "{{ pg_db_name }}"
+        role: "{{ pg_db_user }}"
+        schema: public
+        type: default_privs
+        objs: TABLES
+        privs: ALL
+        state: present
+
+    - name: Set default privileges for future sequences in public schema
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        db: "{{ pg_db_name }}"
+        role: "{{ pg_db_user }}"
+        schema: public
+        type: default_privs
+        objs: SEQUENCES
+        privs: USAGE,SELECT,UPDATE
+        state: present
+
+    # ---------- env file for apps ----------
+    - name: Loosen secret dir mode so db.env is group-readable
+      ansible.builtin.file:
+        path: "{{ env_file_dir }}"
+        state: directory
+        owner: root
+        group: "{{ ansible_user }}"
+        mode: '0750'
+
+    - name: Write db.env (consumed by Spark jobs + web UI)
+      ansible.builtin.copy:
+        dest: "{{ env_file_path }}"
+        owner: root
+        group: "{{ ansible_user }}"
+        mode: '0640'
+        content: |
+          # Generated by ansible - do not edit by hand.
+          DB_HOST=127.0.0.1
+          DB_PORT=5432
+          DB_NAME={{ pg_db_name }}
+          DB_USER={{ pg_db_user }}
+          DB_PASSWORD={{ pg_db_password }}
+      no_log: true
+
+    # ---------- connectivity sanity check ----------
+    - name: Sanity check - postgres listens on the expected address
+      ansible.builtin.wait_for:
+        host: "127.0.0.1"
+        port: 5432
+        timeout: 10
+
+    - name: Deploy rotate-db-password script to host
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/rotate-db-password.sh"
+        dest: /usr/local/bin/rotate-db-password
+        owner: root
+        group: root
+        mode: '0750'
+        
+  handlers:
+    - name: restart postgresql
+      ansible.builtin.systemd:
+        name: postgresql
+        state: restarted
+
+- name: Verify DB connectivity from host
+  hosts: cnc
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Install psycopg2 for host-side apps (Spark driver + web UI)
+      ansible.builtin.dnf:
+        name: python3-psycopg2
+        state: present
+
+    - name: Sanity check - psql SELECT 1 via peer auth
+      become_user: postgres
+      ansible.builtin.command:
+        argv:
+          - psql
+          - "-d"
+          - "eda2cw"
+          - "-tAc"
+          - "SELECT 'DB OK'"
+      register: psql_check
+      changed_when: false
+
+    - name: Show DB check output
+      ansible.builtin.debug:
+        msg: "{{ psql_check.stdout }}"

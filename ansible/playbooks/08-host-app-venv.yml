@@ -1,0 +1,239 @@
+---
+# Application venv on host + deploy pipeline scripts.
+#
+# Creates /opt/eda2cw-venv with psycopg2-binary pinned, and deploys the
+# host-side pipeline scripts (create_job.py, import_manifest.py) under
+# /opt/eda2cw/scripts/. Also deploys prepare_manifest.py to worker-01,
+# which is where it actually runs.
+#
+# Why a dedicated venv (not system python, not cwl-venv):
+#   - cwltool is tightly version-pinned (3.1.20240708091337); mixing DB
+#     deps into that venv risks transitive conflicts on its next upgrade.
+#   - System python3-psycopg2 version drifts with AlmaLinux minor updates;
+#     no pin, no reproducibility.
+#   - A role-scoped venv ("application-layer scripts that touch Postgres")
+#     leaves room for Flask / SQLAlchemy / exporter deps later without
+#     disturbing cwltool or pytorch.
+#
+# psycopg2-binary vs psycopg2:
+#   - -binary ships a precompiled wheel, so we avoid pulling in
+#     libpq-devel + gcc just to build a driver. Acceptable for app use.
+#
+# Version pin: 2.9.9 — stable, long-standing, Python 3.9+ compatible
+# (AlmaLinux 9 ships python3.9).
+
+- name: Host app venv + deploy host-side pipeline scripts
+  hosts: cnc
+  become: true
+  gather_facts: true
+  vars:
+    venv_path: /opt/eda2cw-venv
+    app_root: /opt/eda2cw
+    scripts_dir: /opt/eda2cw/scripts
+    psycopg2_version: "2.9.9"
+    # pyspark 3.5.1 matches the Spark 3.5.x installed by 01-spark.yml. The
+    # driver imports pyspark to build the SparkConf/SparkContext; spark-submit
+    # replaces sys.path anyway, but having pyspark in the venv lets us lint /
+    # unit-test the driver without spark-submit (useful during dev).
+    pyspark_version: "3.5.1"
+
+  tasks:
+    # ---------- system prerequisites ----------
+    - name: Ensure python3 + pip are installed (needed for `python3 -m venv`)
+      ansible.builtin.dnf:
+        name:
+          - python3
+          - python3-pip
+        state: present
+
+    # ---------- app directory tree ----------
+    - name: Ensure /opt/eda2cw exists
+      ansible.builtin.file:
+        path: "{{ app_root }}"
+        state: directory
+        owner: root
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Ensure scripts directory exists
+      ansible.builtin.file:
+        path: "{{ scripts_dir }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    # ---------- virtualenv ----------
+    - name: Create virtualenv at {{ venv_path }}
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -m
+          - venv
+          - "{{ venv_path }}"
+        creates: "{{ venv_path }}/bin/python"
+
+    - name: Upgrade pip inside the venv
+      ansible.builtin.pip:
+        name: pip
+        state: latest
+        virtualenv: "{{ venv_path }}"
+
+    - name: Install psycopg2-binary (pinned to {{ psycopg2_version }})
+      ansible.builtin.pip:
+        name: "psycopg2-binary=={{ psycopg2_version }}"
+        state: present
+        virtualenv: "{{ venv_path }}"
+
+    - name: Install pyspark (pinned to {{ pyspark_version }})
+      ansible.builtin.pip:
+        name: "pyspark=={{ pyspark_version }}"
+        state: present
+        virtualenv: "{{ venv_path }}"
+
+    # ---------- deploy scripts ----------
+    - name: Deploy create_job.py to host
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/create_job.py"
+        dest: "{{ scripts_dir }}/create_job.py"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Deploy import_manifest.py to host
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/import_manifest.py"
+        dest: "{{ scripts_dir }}/import_manifest.py"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    # inference.py is the Spark DRIVER — lives on host only. Executors
+    # receive the mapPartitions closure via Spark's code serialisation at
+    # job-submit time, so there is no worker-side deployment for it.
+    - name: Deploy inference.py to host
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/inference.py"
+        dest: "{{ scripts_dir }}/inference.py"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Deploy export_results.py to host
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/export_results.py"
+        dest: "{{ scripts_dir }}/export_results.py"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    # ---------- sanity checks ----------
+    - name: Sanity check — venv can import psycopg2
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.command:
+        argv:
+          - "{{ venv_path }}/bin/python"
+          - -c
+          - "import psycopg2; print(psycopg2.__version__)"
+      register: psycopg2_check
+      changed_when: false
+
+    - name: Sanity check — create_job.py --help runs under the venv
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.command:
+        argv:
+          - "{{ venv_path }}/bin/python"
+          - "{{ scripts_dir }}/create_job.py"
+          - --help
+      register: create_job_help
+      changed_when: false
+
+    - name: Sanity check — import_manifest.py --help runs under the venv
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.command:
+        argv:
+          - "{{ venv_path }}/bin/python"
+          - "{{ scripts_dir }}/import_manifest.py"
+          - --help
+      register: import_manifest_help
+      changed_when: false
+
+    - name: Sanity check — inference.py --help runs under the venv
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.command:
+        argv:
+          - "{{ venv_path }}/bin/python"
+          - "{{ scripts_dir }}/inference.py"
+          - --help
+      register: inference_help
+      changed_when: false
+
+    - name: Sanity check — export_results.py --help runs under the venv
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.command:
+        argv:
+          - "{{ venv_path }}/bin/python"
+          - "{{ scripts_dir }}/export_results.py"
+          - --help
+      register: export_results_help
+      changed_when: false
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "venv:         {{ venv_path }}"
+          - "psycopg2:     {{ psycopg2_check.stdout }}"
+          - "scripts in:   {{ scripts_dir }}"
+          - "create_job:   help OK"
+          - "import_mani:  help OK"
+          - "inference:    help OK"
+          - "export_res:   help OK"
+
+
+- name: Deploy worker-side pipeline scripts
+  hosts: worker-01
+  become: true
+  gather_facts: false
+  vars:
+    scripts_dir: /opt/eda2cw/scripts
+
+  tasks:
+    - name: Ensure /opt/eda2cw exists on worker-01
+      ansible.builtin.file:
+        path: /opt/eda2cw
+        state: directory
+        owner: root
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Ensure scripts directory exists on worker-01
+      ansible.builtin.file:
+        path: "{{ scripts_dir }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Deploy prepare_manifest.py to worker-01
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/prepare_manifest.py"
+        dest: "{{ scripts_dir }}/prepare_manifest.py"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Sanity check — prepare_manifest.py --help runs on worker-01
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - "{{ scripts_dir }}/prepare_manifest.py"
+          - --help
+      register: prepare_manifest_help
+      changed_when: false
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "scripts in:        {{ scripts_dir }}"
+          - "prepare_manifest:  help OK"

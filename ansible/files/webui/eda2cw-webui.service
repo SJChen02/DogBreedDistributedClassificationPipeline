@@ -1,0 +1,30 @@
+[Unit]
+Description=EDA2CW dog-breed pipeline web UI (Flask + Gunicorn)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=almalinux
+Group=almalinux
+WorkingDirectory=/opt/eda2cw/webui
+# DB credentials are read by app.py from /etc/eda2cw/db.env (same file
+# scripts/create_job.py uses; mode 0640 root:almalinux). No EnvironmentFile
+# here — Flask opens the file directly via the almalinux group.
+ExecStart=/opt/eda2cw-venv/bin/gunicorn \
+    --bind 0.0.0.0:5000 \
+    --workers 2 \
+    --timeout 90 \
+    --access-logfile - \
+    --error-logfile - \
+    app:app
+Restart=on-failure
+RestartSec=3s
+
+# We deliberately do NOT use KillMode=process here. The Flask process itself
+# is fine to be killed on restart — any pipeline runs it launched live in
+# their own transient units (eda2cw-job-<ts>.service, via systemd-run) and
+# are untouched by restarting THIS service. See memory/flask_ui_spec.md.
+
+[Install]
+WantedBy=multi-user.target

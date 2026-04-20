@@ -1,0 +1,22 @@
+# Grafana dashboard provider: tells grafana-server to scan a filesystem
+# directory and register every *.json dashboard it finds there.
+#
+# Placed by 02-monitoring.yml into /etc/grafana/provisioning/dashboards/.
+# Dashboards land under the "Provisioned" folder in the Grafana UI so they
+# don't collide with any manually-imported dashboards in the General folder.
+#
+# disableDeletion=false + allowUiUpdates=false means: user cannot delete or
+# edit provisioned dashboards via the UI (the JSON on disk is authoritative),
+# but they remain free to import/create their own dashboards alongside these.
+apiVersion: 1
+
+providers:
+  - name: 'eda2cw-provisioned'
+    orgId: 1
+    folder: 'EDA2CW Monitoring'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

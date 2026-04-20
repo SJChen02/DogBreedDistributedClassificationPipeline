@@ -1,0 +1,284 @@
+---
+# Dataset staging playbook
+#
+# My plan:
+#   1. Download the kaggle 68.5gb zip onto worker-01 with curl
+#   2. Extract the dataset on worker-01 which will take another 74gb
+#   3. Delete the downloaded zip on worker-01
+#   4. Create a dedicated SSH key on worker-01 for worker-to-worker transfer
+#   5. Authorize that key on worker-02..04
+#   6. Rsync the extracted dataset directly from worker-01 to worker-02..04
+#      (fired in parallel with async, so all three targets copy concurrently)
+#
+# Notes:
+#   - This avoids storing a second large archive on worker-02..04.
+#   - Long-running tasks (download, extract, rsync) run via async/poll so the
+#     SSH connection through the ProxyJump host does not time out.
+#   - A `.dataset_ready` marker on every worker makes reruns near-instant.
+#   - `dataset_filename` is the staged directory/archive name under
+#     `/opt/datasets/` and must be passed explicitly for the dataset being
+#     provisioned. There is no baked-in runtime dataset path.
+
+- name: Download and extract dataset on worker-01
+  hosts: worker-01
+  become: true
+  gather_facts: false
+  vars:
+    dataset_dirname: "{{ dataset_filename | default('') }}"
+    dataset_root_parent: "/opt/datasets"
+    dataset_root: "{{ dataset_root_parent }}/{{ dataset_dirname }}"
+    dataset_stage_dir: "/var/tmp/dataset-staging"
+    dataset_archive: "{{ dataset_stage_dir }}/{{ dataset_dirname }}.zip"
+    dataset_ready_marker: "{{ dataset_root }}/.dataset_ready"
+    curl_auth_fragment: >-
+      {% if auth_header is defined and (auth_header | trim | length > 0) -%}
+      -H {{ auth_header | quote }}
+      {%- elif kaggle_username is defined and kaggle_key is defined
+              and (kaggle_username | trim | length > 0)
+              and (kaggle_key | trim | length > 0) -%}
+      -u {{ (kaggle_username ~ ':' ~ kaggle_key) | quote }}
+      {%- endif %}
+
+  tasks:
+    - name: Require dataset_filename for the staged dataset directory name
+      ansible.builtin.assert:
+        that:
+          - dataset_dirname | trim | length > 0
+        fail_msg: >-
+          Pass dataset_filename explicitly (for example via
+          -e dataset_filename=your-dataset-name) so the staged dataset path is
+          /opt/datasets/<dataset_filename>.
+
+    - name: Require credentials when downloading from Kaggle
+      ansible.builtin.fail:
+        msg: >-
+          Kaggle downloads need credentials. Pass either auth_header or both
+          kaggle_username and kaggle_key.
+      when:
+        - download_url is search('kaggle\\.com')
+        - (auth_header is not defined or auth_header | trim | length == 0)
+        - (kaggle_username is not defined or kaggle_username | trim | length == 0
+           or kaggle_key is not defined or kaggle_key | trim | length == 0)
+
+    - name: Ensure worker-01 has transfer prerequisites
+      ansible.builtin.dnf:
+        name:
+          - curl
+          - unzip
+          - rsync
+          - openssh-clients
+        state: present
+
+    - name: Create staging directory
+      ansible.builtin.file:
+        path: "{{ dataset_stage_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Create dataset root directory
+      ansible.builtin.file:
+        path: "{{ dataset_root }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Check whether dataset is already extracted on worker-01
+      ansible.builtin.stat:
+        path: "{{ dataset_ready_marker }}"
+      register: dataset_ready
+
+    # Async download: up to 24 hours, polled every 60s.
+    # --continue-at - lets us resume a partial archive across reruns.
+    # --speed-limit + --speed-time: if throughput drops below 1 KB/s
+    #   for 5 minutes, curl exits non-zero so --retry can restart it.
+    #   This turns "silent TCP stall" into a detectable failure.
+    - name: Download dataset archive with curl
+      ansible.builtin.shell: >-
+        curl -fL --retry 6 --retry-delay 10 --retry-all-errors
+        --speed-limit 1024 --speed-time 300
+        --continue-at -
+        --output {{ dataset_archive | quote }}
+        {{ curl_auth_fragment }}
+        {{ download_url | quote }}
+      when: not dataset_ready.stat.exists
+      async: 86400
+      poll: 60
+
+    # Async extract via shell (the unarchive module does not support async).
+    # Up to 6 hours, polled every 30s.
+    - name: Extract dataset archive
+      ansible.builtin.shell: >-
+        unzip -o -q {{ dataset_archive | quote }}
+        -d {{ dataset_root | quote }}
+      when: not dataset_ready.stat.exists
+      async: 21600
+      poll: 30
+
+    # Fix ownership separately (shell-based unzip extracts as root).
+    # Async with a short budget - chown -R on 74GB is a few minutes at most.
+    - name: Chown extracted dataset to {{ ansible_user }}
+      ansible.builtin.shell: >-
+        chown -R {{ ansible_user }}:{{ ansible_user }} {{ dataset_root | quote }}
+      when: not dataset_ready.stat.exists
+      async: 1800
+      poll: 10
+
+    - name: Mark dataset as ready on worker-01
+      ansible.builtin.file:
+        path: "{{ dataset_ready_marker }}"
+        state: touch
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0644'
+      when: not dataset_ready.stat.exists
+
+    - name: Delete downloaded zip after extraction
+      ansible.builtin.file:
+        path: "{{ dataset_archive }}"
+        state: absent
+      when: not dataset_ready.stat.exists
+
+
+- name: Prepare worker-to-worker rsync access on worker-01
+  hosts: worker-01
+  become: true
+  gather_facts: false
+  vars:
+    ansible_user_home: "/home/{{ ansible_user }}"
+    rsync_ssh_key_path: "{{ ansible_user_home }}/.ssh/ansible_rsync"
+
+  tasks:
+    - name: Ensure SSH directory exists for rsync user
+      ansible.builtin.file:
+        path: "{{ ansible_user_home }}/.ssh"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0700'
+
+    - name: Generate dedicated SSH key for worker-to-worker rsync
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.shell: >-
+        ssh-keygen -t ed25519 -N ''
+        -f {{ rsync_ssh_key_path | quote }}
+        -C ansible-rsync
+      args:
+        creates: "{{ rsync_ssh_key_path }}"
+
+    - name: Read rsync public key from worker-01
+      ansible.builtin.slurp:
+        src: "{{ rsync_ssh_key_path }}.pub"
+      register: worker01_rsync_pubkey
+
+
+- name: Prepare remaining workers for direct rsync
+  hosts: workers:!worker-01
+  become: true
+  gather_facts: false
+  vars:
+    dataset_dirname: "{{ dataset_filename | default('') }}"
+    dataset_root_parent: "/opt/datasets"
+    dataset_root: "{{ dataset_root_parent }}/{{ dataset_dirname }}"
+    dataset_ready_marker: "{{ dataset_root }}/.dataset_ready"
+    ansible_user_home: "/home/{{ ansible_user }}"
+
+  tasks:
+    - name: Check whether dataset is already present on target worker
+      ansible.builtin.stat:
+        path: "{{ dataset_ready_marker }}"
+      register: target_dataset_ready
+
+    - name: Ensure target workers have rsync installed
+      ansible.builtin.dnf:
+        name: rsync
+        state: present
+
+    - name: Create dataset root parent on target workers
+      ansible.builtin.file:
+        path: "{{ dataset_root_parent }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Create dataset root on target workers
+      ansible.builtin.file:
+        path: "{{ dataset_root }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Ensure SSH directory exists for rsync user on target workers
+      ansible.builtin.file:
+        path: "{{ ansible_user_home }}/.ssh"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0700'
+
+    - name: Authorize worker-01 rsync key on target workers
+      ansible.posix.authorized_key:
+        user: "{{ ansible_user }}"
+        state: present
+        key: "{{ hostvars['worker-01'].worker01_rsync_pubkey.content | b64decode }}"
+
+
+- name: Rsync extracted dataset from worker-01 to worker-02..04
+  hosts: worker-01
+  become: true
+  gather_facts: false
+  vars:
+    dataset_dirname: "{{ dataset_filename | default('') }}"
+    dataset_root_parent: "/opt/datasets"
+    dataset_root: "{{ dataset_root_parent }}/{{ dataset_dirname }}"
+    dataset_ready_marker: "{{ dataset_root }}/.dataset_ready"
+    ansible_user_home: "/home/{{ ansible_user }}"
+    rsync_ssh_key_path: "{{ ansible_user_home }}/.ssh/ansible_rsync"
+    # List of target workers that do not yet have the ready marker.
+    rsync_targets: >-
+      {{ groups['workers']
+         | difference(['worker-01'])
+         | reject('in', (groups['workers'] | difference(['worker-01']))
+                        | map('extract', hostvars)
+                        | selectattr('target_dataset_ready.stat.exists', 'equalto', true)
+                        | map(attribute='inventory_hostname')
+                        | list)
+         | list }}
+
+  tasks:
+    - name: Fire off rsync to each target worker in parallel
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.shell: >-
+        rsync -aH --partial --info=progress2
+        -e "ssh -i {{ rsync_ssh_key_path }} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+        {{ dataset_root }}/
+        {{ ansible_user }}@{{ hostvars[item].ansible_host }}:{{ dataset_root }}/
+      loop: "{{ rsync_targets }}"
+      async: 43200        # up to 12 hours per target
+      poll: 0             # fire-and-return: all three launch concurrently
+      register: rsync_jobs
+
+    # async_status must run as the same user that launched the async job,
+    # otherwise it looks in /root/.ansible_async/ instead of ~almalinux/.ansible_async/.
+    - name: Wait for all parallel rsyncs to complete
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.async_status:
+        jid: "{{ item.ansible_job_id }}"
+      loop: "{{ rsync_jobs.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      register: rsync_poll
+      until: rsync_poll.finished
+      retries: 1440         # 1440 * 30s = 12 hours
+      delay: 30
+
+    - name: Touch ready marker on target workers
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.shell: >-
+        ssh -i {{ rsync_ssh_key_path }}
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+        {{ ansible_user }}@{{ hostvars[item].ansible_host }}
+        touch {{ dataset_ready_marker | quote }}
+      loop: "{{ rsync_targets }}"

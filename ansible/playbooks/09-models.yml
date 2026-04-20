@@ -1,0 +1,196 @@
+---
+# Pre-cache every torchvision model that the pipeline can switch between.
+#
+# Why this playbook exists:
+#   - The web UI now lets the operator pick from a small registry of
+#     supported torchvision classifiers.
+#   - Inference must not hit the public internet at Spark-submit time.
+#   - Caching every supported model up front means switching model in the UI
+#     does not require a second provisioning pass.
+#
+# Current supported set:
+#   - resnet50_imagenet1k_v2
+#   - convnext_large_imagenet1k_v1
+#   - vit_h_14_imagenet1k_swag_e2e_v1
+#
+# Important scope boundary:
+#   - This playbook only caches torchvision models. OpenCLIP / EVA-CLIP are
+#     intentionally excluded because they are not drop-in replacements for the
+#     current inference path; they need extra dependencies and a different
+#     prediction flow.
+#
+# Cache layout:
+#   - TORCH_HOME=/opt/torch-cache on every worker.
+#   - Download once on worker-01, rsync to worker-02..04, then lock the tree
+#     back down to root:almalinux read-only.
+
+- name: Ensure /opt/torch-cache exists on every worker
+  hosts: workers
+  become: true
+  gather_facts: false
+  vars:
+    torch_cache_root: /opt/torch-cache
+
+  tasks:
+    - name: Create {{ torch_cache_root }} (top level)
+      ansible.builtin.file:
+        path: "{{ torch_cache_root }}"
+        state: directory
+        owner: root
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Create {{ torch_cache_root }}/hub
+      ansible.builtin.file:
+        path: "{{ torch_cache_root }}/hub"
+        state: directory
+        owner: root
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Create {{ torch_cache_root }}/hub/checkpoints (bootstrap writable)
+      ansible.builtin.file:
+        path: "{{ torch_cache_root }}/hub/checkpoints"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+
+- name: Download supported torchvision model weights on worker-01
+  hosts: worker-01
+  become: true
+  gather_facts: false
+  vars:
+    pytorch_venv: /opt/pytorch-venv
+    torch_cache_root: /opt/torch-cache
+    supported_torchvision_models:
+      - key: resnet50_imagenet1k_v2
+        builder: resnet50
+        weight_enum: ResNet50_Weights.IMAGENET1K_V2
+      - key: convnext_large_imagenet1k_v1
+        builder: convnext_large
+        weight_enum: ConvNeXt_Large_Weights.IMAGENET1K_V1
+      - key: vit_h_14_imagenet1k_swag_e2e_v1
+        builder: vit_h_14
+        weight_enum: ViT_H_14_Weights.IMAGENET1K_SWAG_E2E_V1
+
+  tasks:
+    - name: Cache {{ item.key }} on worker-01
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.command:
+        argv:
+          - "{{ pytorch_venv }}/bin/python"
+          - "-c"
+          - >-
+            from torchvision.models import get_model, get_weight;
+            weights = get_weight('{{ item.weight_enum }}');
+            model = get_model('{{ item.builder }}', weights=weights);
+            model.eval();
+            print('cached {{ item.key }}')
+      environment:
+        TORCH_HOME: "{{ torch_cache_root }}"
+      register: model_download
+      changed_when: "'Downloading' in (model_download.stderr | default(''))"
+      loop: "{{ supported_torchvision_models }}"
+      loop_control:
+        label: "{{ item.key }}"
+      async: 14400
+      poll: 30
+
+
+- name: Fan out cached torchvision weights from worker-01 to worker-02..04
+  hosts: worker-01
+  become: true
+  gather_facts: false
+  vars:
+    ansible_user_home: "/home/{{ ansible_user }}"
+    rsync_ssh_key_path: "{{ ansible_user_home }}/.ssh/ansible_rsync"
+    torch_cache_root: /opt/torch-cache
+    rsync_targets: "{{ groups['workers'] | difference(['worker-01']) }}"
+
+  tasks:
+    - name: Rsync torch checkpoints directory to target workers
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.shell: >-
+        rsync -aH --partial
+        -e "ssh -i {{ rsync_ssh_key_path }} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+        {{ torch_cache_root }}/hub/checkpoints/
+        {{ ansible_user }}@{{ hostvars[item].ansible_host }}:{{ torch_cache_root }}/hub/checkpoints/
+      loop: "{{ rsync_targets }}"
+
+
+- name: Lock down torch cache to root:almalinux read-only on every worker
+  hosts: workers
+  become: true
+  gather_facts: false
+  vars:
+    torch_cache_root: /opt/torch-cache
+
+  tasks:
+    - name: Chown + chmod torch cache tree (dirs 0755, files 0644)
+      ansible.builtin.file:
+        path: "{{ torch_cache_root }}"
+        state: directory
+        owner: root
+        group: "{{ ansible_user }}"
+        recurse: true
+        mode: u=rwX,g=rX,o=rX
+
+
+- name: Verify every supported model loads from cache on every worker
+  hosts: workers
+  become: true
+  gather_facts: false
+  vars:
+    pytorch_venv: /opt/pytorch-venv
+    torch_cache_root: /opt/torch-cache
+    supported_torchvision_models:
+      - key: resnet50_imagenet1k_v2
+        builder: resnet50
+        weight_enum: ResNet50_Weights.IMAGENET1K_V2
+      - key: convnext_large_imagenet1k_v1
+        builder: convnext_large
+        weight_enum: ConvNeXt_Large_Weights.IMAGENET1K_V1
+      - key: vit_h_14_imagenet1k_swag_e2e_v1
+        builder: vit_h_14
+        weight_enum: ViT_H_14_Weights.IMAGENET1K_SWAG_E2E_V1
+
+  tasks:
+    - name: Load {{ item.key }} from local cache
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.command:
+        argv:
+          - "{{ pytorch_venv }}/bin/python"
+          - "-c"
+          - >-
+            from torchvision.models import get_model, get_weight;
+            weights = get_weight('{{ item.weight_enum }}');
+            model = get_model('{{ item.builder }}', weights=weights);
+            model.eval();
+            print('{{ item.key }} OK')
+      environment:
+        TORCH_HOME: "{{ torch_cache_root }}"
+      register: model_verify
+      changed_when: false
+      loop: "{{ supported_torchvision_models }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Assert no verification step tried to download weights
+      ansible.builtin.assert:
+        that:
+          - "'Downloading' not in (item.stderr | default(''))"
+        fail_msg: >-
+          {{ inventory_hostname }} tried to download weights during verification.
+          The cache fan-out is incomplete for one of the supported models.
+      loop: "{{ model_verify.results }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+
+    - name: Show per-worker cache verification summary
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} -> {{ item.stdout }}"
+      loop: "{{ model_verify.results }}"
+      loop_control:
+        label: "{{ item.item.key }}"

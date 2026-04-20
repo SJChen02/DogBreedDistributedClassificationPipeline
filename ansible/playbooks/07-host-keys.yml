@@ -1,0 +1,152 @@
+---
+# Host → workers SSH trust for the runtime pipeline.
+#
+# Why this playbook exists:
+#   After provisioning, end users only reach the HOST VM (cnc, 10.134.12.33) —
+#   the controller (WSL) is a setup-time tool and is NOT in the runtime path.
+#   The host orchestrates the pipeline (cwltool, Spark master, Postgres, web UI),
+#   so every "talk to a worker" action at runtime must originate from the host,
+#   not the controller. For example, the CWL `prepare_manifest` step will be
+#   `ssh almalinux@10.134.12.83 'python3 /opt/eda2cw/scripts/prepare_manifest.py ...'`
+#   followed by `scp almalinux@10.134.12.83:/var/tmp/manifest-<job>.csv ...`.
+#
+#   That requires the host to hold a private key whose public key is trusted
+#   by `almalinux@worker-0N`. We generate a dedicated key (not a reuse of the
+#   ansible controller key) so that its scope is explicit: "host → workers,
+#   runtime only". This mirrors the existing worker-01 → worker-02..04
+#   `ansible_rsync` key pattern in 03-dataset.yml.
+#
+# Design notes:
+#   - Hostnames (worker-01, host, …) do NOT resolve — there is no DNS and no
+#     /etc/hosts entry. SSH from host to workers MUST use raw IPs, which we
+#     pull from `hostvars[...].ansible_host` in the inventory.
+#   - The key is ed25519 (short, fast, standard).
+#   - Verification is host-initiated SSH-by-IP to every worker; anything less
+#     wouldn't prove what this playbook is actually for.
+
+- name: Generate dedicated host→workers SSH key on host
+  hosts: cnc
+  become: true
+  gather_facts: false
+  vars:
+    ansible_user_home: "/home/{{ ansible_user }}"
+    host_to_workers_key: "{{ ansible_user_home }}/.ssh/eda2cw_host_to_workers"
+
+  tasks:
+    - name: Ensure .ssh directory exists on host
+      ansible.builtin.file:
+        path: "{{ ansible_user_home }}/.ssh"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0700'
+
+    - name: Generate dedicated ed25519 key for host→workers
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.shell: >-
+        ssh-keygen -t ed25519 -N ''
+        -f {{ host_to_workers_key | quote }}
+        -C eda2cw-host-to-workers
+      args:
+        creates: "{{ host_to_workers_key }}"
+
+    - name: Read host→workers public key from host
+      ansible.builtin.slurp:
+        src: "{{ host_to_workers_key }}.pub"
+      register: host_to_workers_pubkey
+
+    - name: Seed known_hosts on host with every worker's public host key
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.shell: >-
+        ssh-keyscan -H -T 10 {{ hostvars[item].ansible_host }}
+        >> {{ ansible_user_home }}/.ssh/known_hosts
+      loop: "{{ groups['workers'] }}"
+      loop_control:
+        label: "{{ item }} ({{ hostvars[item].ansible_host }})"
+      changed_when: false
+
+    - name: Deduplicate known_hosts
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.shell: >-
+        sort -u {{ ansible_user_home }}/.ssh/known_hosts
+        -o {{ ansible_user_home }}/.ssh/known_hosts
+      changed_when: false
+
+    - name: Ensure known_hosts has correct ownership and mode
+      ansible.builtin.file:
+        path: "{{ ansible_user_home }}/.ssh/known_hosts"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0644'
+
+
+- name: Authorize host public key on every worker
+  hosts: workers
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Ensure .ssh directory exists on worker
+      ansible.builtin.file:
+        path: "/home/{{ ansible_user }}/.ssh"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0700'
+
+    - name: Install host→workers public key into authorized_keys
+      ansible.posix.authorized_key:
+        user: "{{ ansible_user }}"
+        state: present
+        key: "{{ hostvars['host'].host_to_workers_pubkey.content | b64decode }}"
+
+
+- name: Verify host can SSH to every worker by IP
+  hosts: cnc
+  become: true
+  gather_facts: false
+  vars:
+    ansible_user_home: "/home/{{ ansible_user }}"
+    host_to_workers_key: "{{ ansible_user_home }}/.ssh/eda2cw_host_to_workers"
+
+  tasks:
+    - name: SSH from host to each worker and run `hostname -I`
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.command:
+        argv:
+          - ssh
+          - -i
+          - "{{ host_to_workers_key }}"
+          - -o
+          - BatchMode=yes
+          - -o
+          - ConnectTimeout=5
+          - -o
+          - StrictHostKeyChecking=yes
+          - "{{ ansible_user }}@{{ hostvars[item].ansible_host }}"
+          - "hostname -I"
+      loop: "{{ groups['workers'] }}"
+      loop_control:
+        label: "{{ item }} ({{ hostvars[item].ansible_host }})"
+      register: ssh_checks
+      changed_when: false
+
+    - name: Assert every worker answered with its own IP
+      ansible.builtin.assert:
+        that:
+          - item.stdout is search(hostvars[item.item].ansible_host)
+        fail_msg: >-
+          SSH to {{ item.item }} ({{ hostvars[item.item].ansible_host }}) did
+          not return the expected IP. Got: {{ item.stdout | trim }}
+        success_msg: >-
+          ✓ {{ item.item }} ({{ hostvars[item.item].ansible_host }}) reachable
+          from host
+      loop: "{{ ssh_checks.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Summary — host→workers SSH trust verified
+      ansible.builtin.debug:
+        msg: >-
+          Host (10.134.12.33) can now SSH to all {{ groups['workers'] | length }}
+          workers as {{ ansible_user }} using key {{ host_to_workers_key }}.
+          Runtime pipeline (CWL → prepare_manifest → scp) is unblocked.

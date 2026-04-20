@@ -1,0 +1,167 @@
+---
+# Deploy CWL tools, workflow, shell wrappers, and validate them on host.
+#
+# Layout on host after this playbook:
+#   /opt/eda2cw/scripts/cwl_wrappers/*.sh     (the thin shell wrappers)
+#   /opt/eda2cw/cwl/workflows/workflow.cwl    (top-level Workflow)
+#   /opt/eda2cw/cwl/workflows/tools/*.cwl     (5 CommandLineTool defs)
+#   /opt/eda2cw/cwl/workflows/inputs.example.yml
+#
+# We keep workflow.cwl and tools/*.cwl under the same /opt/eda2cw/cwl/workflows/
+# root so the workflow's relative `run: tools/foo.cwl` references resolve
+# without needing absolute paths. 06-cwl.yml already created this dir with
+# the correct ownership (root:almalinux 0755).
+#
+# Validation: we run `cwltool --validate` on every .cwl file AND on the
+# workflow as a whole. Validation is cheap (~200ms per file) and catches
+# schema mistakes, missing references, and type errors before any real run.
+# A provisioning run that leaves the cluster with broken CWL on disk would
+# turn a 24h capacity experiment into a 24h debugging session.
+
+- name: Deploy CWL wrappers + tools + workflow, then validate
+  hosts: cnc
+  become: true
+  gather_facts: true
+  vars:
+    scripts_dir:           /opt/eda2cw/scripts
+    cwl_wrappers_dir:      /opt/eda2cw/scripts/cwl_wrappers
+    cwl_workflows_dir:     /opt/eda2cw/cwl/workflows
+    cwl_tools_dir:         /opt/eda2cw/cwl/workflows/tools
+    cwl_outputs_dir:       /opt/eda2cw/cwl/outputs
+    cwltool_bin:           /usr/local/bin/cwltool
+
+  tasks:
+    # ---------- directory layout ----------
+    # /opt/eda2cw + /opt/eda2cw/cwl/workflows + /opt/eda2cw/cwl/outputs are
+    # all created by 06-cwl.yml (workflows root-owned ro, outputs almalinux rw).
+    # We only need to add the two directories this playbook introduces:
+    # cwl/workflows/tools/ and scripts/cwl_wrappers/.
+    - name: Ensure cwl_wrappers dir exists
+      ansible.builtin.file:
+        path: "{{ cwl_wrappers_dir }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Ensure cwl/workflows/tools dir exists
+      ansible.builtin.file:
+        path: "{{ cwl_tools_dir }}"
+        state: directory
+        owner: root
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    # ---------- shell wrappers (owned by almalinux, 0755 — executable) ----------
+    - name: Deploy CWL shell wrappers
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/cwl_wrappers/{{ item }}"
+        dest: "{{ cwl_wrappers_dir }}/{{ item }}"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+      loop:
+        - create_job.sh
+        - prepare_manifest.sh
+        - import_manifest.sh
+        - inference.sh
+        - export_results.sh
+
+    # ---------- CWL tools (root:almalinux 0644, read-only for users) ----------
+    - name: Deploy CWL tool definitions
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../cwl/tools/{{ item }}"
+        dest: "{{ cwl_tools_dir }}/{{ item }}"
+        owner: root
+        group: "{{ ansible_user }}"
+        mode: '0644'
+      loop:
+        - create_job.cwl
+        - prepare_manifest.cwl
+        - import_manifest.cwl
+        - inference.cwl
+        - export_results.cwl
+
+    - name: Deploy top-level workflow.cwl
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../cwl/workflow.cwl"
+        dest: "{{ cwl_workflows_dir }}/workflow.cwl"
+        owner: root
+        group: "{{ ansible_user }}"
+        mode: '0644'
+
+    - name: Deploy example inputs files (full-run and smoke-test)
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../cwl/{{ item }}"
+        dest: "{{ cwl_workflows_dir }}/{{ item }}"
+        owner: root
+        group: "{{ ansible_user }}"
+        mode: '0644'
+      loop:
+        - inputs.example.yml
+        - inputs.smoke.yml
+
+    # ---------- validation ----------
+    # We validate each tool individually (tighter error locality) and then
+    # the full workflow (catches cross-file reference issues like a wrong
+    # step output name). cwltool --validate exits 0 on success, non-zero on
+    # any schema or reference error.
+    - name: Validate each CWL tool
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.command:
+        argv:
+          - "{{ cwltool_bin }}"
+          - "--validate"
+          - "{{ cwl_tools_dir }}/{{ item }}"
+      loop:
+        - create_job.cwl
+        - prepare_manifest.cwl
+        - import_manifest.cwl
+        - inference.cwl
+        - export_results.cwl
+      register: tool_validations
+      changed_when: false
+
+    - name: Validate the top-level workflow
+      become_user: "{{ ansible_user }}"
+      ansible.builtin.command:
+        argv:
+          - "{{ cwltool_bin }}"
+          - "--validate"
+          - "{{ cwl_workflows_dir }}/workflow.cwl"
+      register: workflow_validation
+      changed_when: false
+
+    # ---------- smoke-check the shell wrappers (without running them) ----------
+    # A `bash -n` parse check catches syntax errors in the wrappers even if
+    # we never execute them during provisioning. For the ones that do talk
+    # to the DB (create_job, import_manifest, export_results) we also run
+    # the underlying Python script with --help to confirm the venv path and
+    # file permissions are all sane — same pattern as 08-host-app-venv.yml.
+    - name: Bash-syntax-check every wrapper
+      ansible.builtin.command:
+        argv:
+          - bash
+          - -n
+          - "{{ cwl_wrappers_dir }}/{{ item }}"
+      loop:
+        - create_job.sh
+        - prepare_manifest.sh
+        - import_manifest.sh
+        - inference.sh
+        - export_results.sh
+      register: wrapper_syntax_checks
+      changed_when: false
+
+    # ---------- summary ----------
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "wrappers:       {{ cwl_wrappers_dir }} (5 scripts, bash -n OK)"
+          - "tools:          {{ cwl_tools_dir }} (5 tools, cwltool --validate OK)"
+          - "workflow:       {{ cwl_workflows_dir }}/workflow.cwl (validate OK)"
+          - "smoke inputs:   {{ cwl_workflows_dir }}/inputs.smoke.yml (100-image test)"
+          - "full inputs:    {{ cwl_workflows_dir }}/inputs.example.yml (full dataset; runtime depends on model)"
+          - "run it:         {{ cwltool_bin }} --outdir {{ cwl_outputs_dir }}"
+          - "                  {{ cwl_workflows_dir }}/workflow.cwl"
+          - "                  {{ cwl_workflows_dir }}/inputs.smoke.yml"

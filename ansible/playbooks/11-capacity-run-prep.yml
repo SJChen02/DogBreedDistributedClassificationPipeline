@@ -1,0 +1,44 @@
+---
+# Prep the host for the 24h capacity run.
+#
+# Two trivial-but-required pieces of runtime scaffolding that the pipeline
+# itself doesn't install:
+#   1. tmux — so `cwltool` runs inside a detachable session and survives
+#      ssh disconnects over a multi-hour window (see viva notes §26).
+#   2. /var/log/eda2cw/ — the log directory that `cwltool ... | tee -a`
+#      writes to during the capacity run (see viva notes §27).
+#
+# Kept in its own playbook (rather than slotted into 08-host-app-venv.yml)
+# so the intent is discoverable from the filename alone — reviewer reading
+# playbooks/ can see "11 = capacity-run prep" without opening the file.
+#
+# Idempotent: rerunning is a no-op once tmux is installed and the dir exists.
+
+- name: Prep host for 24h capacity run (tmux + log directory)
+  hosts: cnc
+  become: true
+  tasks:
+    - name: Install tmux (for re-attachable 24h capacity session)
+      ansible.builtin.dnf:
+        name: tmux
+        state: present
+
+    - name: Create /var/log/eda2cw/ (capacity-run log destination)
+      ansible.builtin.file:
+        path: /var/log/eda2cw
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0755'
+
+    - name: Confirm tmux is on PATH and the log dir is writable
+      ansible.builtin.shell: |
+        command -v tmux >/dev/null && tmux -V
+        test -w /var/log/eda2cw && echo "log dir writable"
+      register: prep_check
+      changed_when: false
+      become_user: "{{ ansible_user }}"
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg: "{{ prep_check.stdout_lines }}"

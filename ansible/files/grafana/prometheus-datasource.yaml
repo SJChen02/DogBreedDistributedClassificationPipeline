@@ -1,0 +1,18 @@
+# Grafana provisioned Prometheus datasource.
+#
+# Placed by 02-monitoring.yml into /etc/grafana/provisioning/datasources/.
+# Loaded by grafana-server at startup; subsequent restarts re-apply idempotently.
+#
+# If the user added a "Prometheus" datasource manually via the UI before this
+# provisioning was added, Grafana reconciles by name — the provisioned spec
+# wins and becomes read-only in the UI. The TSDB at /var/lib/prometheus is
+# untouched either way (datasources are just pointers).
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://localhost:9090
+    isDefault: true
+    editable: true
