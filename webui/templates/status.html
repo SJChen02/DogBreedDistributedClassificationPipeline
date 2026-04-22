@@ -11,6 +11,12 @@
     <dt>Model</dt>          <dd>{{ format_model_label(job.model_name) }}</dd>
     {% if job.notes %}<dt>Notes</dt><dd>{{ job.notes }}</dd>{% endif %}
   </dl>
+  {% if job.status in ['pending', 'running'] %}
+  <form method="post" action="{{ url_for('stop', job_id=job.job_id) }}" class="action-row" id="stop-form"
+        onsubmit="return confirm('Stop this job and mark it failed?');">
+    <button type="submit" class="download-btn secondary-btn" id="stop-btn">Stop job</button>
+  </form>
+  {% endif %}
 </section>
 
 <section class="card">
@@ -94,6 +100,7 @@ async function refresh() {
   const downloadMsg = document.getElementById('download-msg');
   const downloadLink = document.getElementById('download-link');
   const errorCard = document.getElementById('error-card');
+  const stopForm = document.getElementById('stop-form');
 
   if (d.status === 'completed') {
     downloadCard.hidden = false;
@@ -117,6 +124,10 @@ async function refresh() {
     document.getElementById('error-msg').textContent =
       d.error_message || '(no error message recorded)';
     document.getElementById('log-tail').textContent = d.log_tail || '(log not available)';
+  }
+
+  if (stopForm && d.status !== 'pending' && d.status !== 'running') {
+    stopForm.hidden = true;
   }
 
   if (d.status === 'failed' || (d.status === 'completed' && d.results_csv_path)) {

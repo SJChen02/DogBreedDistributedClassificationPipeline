@@ -1,12 +1,13 @@
-# Allow the Flask web UI (running as `almalinux`) to launch pipeline runs as
-# independent systemd units via `systemd-run`. Scoped narrowly: only that one
-# binary, NOPASSWD so the subprocess doesn't hang.
+# Allow the Flask web UI (running as `almalinux`) to launch and stop pipeline
+# runs as independent systemd units. NOPASSWD so the subprocesses do not hang.
 #
 # Why this is needed: if Flask launched cwltool as a direct child subprocess,
 # systemd's default KillMode=control-group would SIGKILL the whole pipeline
 # when the Flask service is restarted. Launching each run as its own transient
 # unit (eda2cw-job-<ts>.service) decouples pipeline lifetime from Flask's.
+# We also allow `systemctl stop eda2cw-job-*` so the UI can expose a manual
+# stop button for long or misbehaving runs.
 # See memory/flask_ui_spec.md for the full rationale.
 #
 # Dropped at /etc/sudoers.d/eda2cw-webui (0440, root:root).
-almalinux ALL=(root) NOPASSWD: /usr/bin/systemd-run
+almalinux ALL=(root) NOPASSWD: /usr/bin/systemd-run, /usr/bin/systemctl stop eda2cw-job-*

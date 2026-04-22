@@ -23,6 +23,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 import psycopg2
 import psycopg2.extras
@@ -120,7 +121,7 @@ def write_unit_name(job_id: int, unit_name: str) -> None:
     unit_file_for(job_id).write_text(f"{unit_name}\n", encoding="utf-8")
 
 
-def read_unit_name(job_id: int) -> str | None:
+def read_unit_name(job_id: int) -> Optional[str]:
     try:
         return unit_file_for(job_id).read_text(encoding="utf-8").strip() or None
     except OSError:
