@@ -309,8 +309,8 @@ def mark_job_running(conn, job_id: int) -> None:
     with conn, conn.cursor() as cur:
         cur.execute(
             "UPDATE workflow_runs SET status = 'running', started_at = now() "
-            "WHERE job_id = %s AND status IN ('pending', 'running')",
-            (job_id,),
+            "WHERE job_id = %(job_id)s AND status IN ('pending', 'running')",
+            {"job_id": job_id},
         )
         if cur.rowcount == 0:
             raise RuntimeError(
@@ -323,9 +323,9 @@ def fetch_pending_manifest(conn, job_id: int):
     with conn.cursor() as cur:
         cur.execute(
             "SELECT manifest_id, relative_path FROM job_manifest "
-            "WHERE job_id = %s AND status = 'pending' "
+            "WHERE job_id = %(job_id)s AND status = 'pending' "
             "ORDER BY manifest_id",
-            (job_id,),
+            {"job_id": job_id},
         )
         return cur.fetchall()
 
@@ -337,6 +337,8 @@ def persist_results(conn, job_id: int, model_name: str, ok_rows, fail_rows):
     """
     with conn, conn.cursor() as cur:
         if ok_rows:
+            # execute_values uses this single %s as the placeholder for the
+            # entire list of row tuples supplied in the third argument.
             execute_values(
                 cur,
                 "INSERT INTO inference_results "
@@ -351,6 +353,8 @@ def persist_results(conn, job_id: int, model_name: str, ok_rows, fail_rows):
                 page_size=500,
             )
 
+            # Same execute_values rule here: %s stands for the VALUES table
+            # built from the Python list, not for one scalar parameter.
             execute_values(
                 cur,
                 "UPDATE job_manifest AS m SET "
@@ -362,6 +366,7 @@ def persist_results(conn, job_id: int, model_name: str, ok_rows, fail_rows):
             )
 
         if fail_rows:
+            # Same execute_values rule here as above.
             execute_values(
                 cur,
                 "UPDATE job_manifest AS m SET "
@@ -377,10 +382,15 @@ def mark_job_terminal(conn, job_id: int, status: str, error_message: str = None)
     assert status in ("completed", "failed"), status
     with conn, conn.cursor() as cur:
         cur.execute(
-            "UPDATE workflow_runs SET status = %s, finished_at = now(), "
-            "error_message = COALESCE(%s, error_message) "
-            "WHERE job_id = %s",
-            (status, error_message, job_id),
+            "UPDATE workflow_runs "
+            "SET status = %(status)s, finished_at = now(), "
+            "error_message = COALESCE(%(error_message)s, error_message) "
+            "WHERE job_id = %(job_id)s",
+            {
+                "status": status,
+                "error_message": error_message,
+                "job_id": job_id,
+            },
         )
 
 

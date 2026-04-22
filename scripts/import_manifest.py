@@ -13,7 +13,7 @@
 #      Catches "wrong CSV for this job" and "typo in --job-id" early.
 #
 # Restart safety:
-#   DELETE FROM job_manifest WHERE job_id = %s runs first. If a previous
+#   DELETE FROM job_manifest WHERE job_id = %(job_id)s runs first. If a previous
 #   import crashed midway, rerunning produces the same final state (wipe
 #   then bulk-insert). The DELETE + COPY + UPDATE run inside a single
 #   transaction — either the whole import lands or none of it does.
@@ -157,8 +157,8 @@ def main() -> int:
             with conn.cursor() as cur:
                 # 1. Parent row must exist.
                 cur.execute(
-                    "SELECT 1 FROM workflow_runs WHERE job_id = %s",
-                    (args.job_id,),
+                    "SELECT 1 FROM workflow_runs WHERE job_id = %(job_id)s",
+                    {"job_id": args.job_id},
                 )
                 if cur.fetchone() is None:
                     raise RuntimeError(
@@ -168,8 +168,8 @@ def main() -> int:
 
                 # 2. Wipe any previous attempt's rows for this job.
                 cur.execute(
-                    "DELETE FROM job_manifest WHERE job_id = %s",
-                    (args.job_id,),
+                    "DELETE FROM job_manifest WHERE job_id = %(job_id)s",
+                    {"job_id": args.job_id},
                 )
                 deleted = cur.rowcount
                 if deleted > 0:
@@ -186,8 +186,10 @@ def main() -> int:
 
                 # 4. Stamp image_count on workflow_runs.
                 cur.execute(
-                    "UPDATE workflow_runs SET image_count = %s WHERE job_id = %s",
-                    (inserted, args.job_id),
+                    "UPDATE workflow_runs "
+                    "SET image_count = %(image_count)s "
+                    "WHERE job_id = %(job_id)s",
+                    {"image_count": inserted, "job_id": args.job_id},
                 )
     except (psycopg2.Error, RuntimeError) as e:
         print(f"error: import failed: {e}", file=sys.stderr)

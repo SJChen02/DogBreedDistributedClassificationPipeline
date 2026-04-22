@@ -96,9 +96,14 @@ def main() -> int:
                 cur.execute(
                     "INSERT INTO workflow_runs "
                     "    (dataset_name, dataset_url, model_name, notes) "
-                    "VALUES (%s, %s, %s, %s) "
+                    "VALUES (%(dataset_name)s, %(dataset_url)s, %(model_name)s, %(notes)s) "
                     "RETURNING job_id",
-                    (args.dataset, args.dataset_url, args.model, args.notes),
+                    {
+                        "dataset_name": args.dataset,
+                        "dataset_url": args.dataset_url,
+                        "model_name": args.model,
+                        "notes": args.notes,
+                    },
                 )
                 (job_id,) = cur.fetchone()
     except psycopg2.Error as e:

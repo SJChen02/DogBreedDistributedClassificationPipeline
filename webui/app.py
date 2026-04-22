@@ -163,9 +163,10 @@ def reconcile_early_failure(conn, job_id: int) -> bool:
     with conn.cursor() as cur:
         cur.execute(
             "UPDATE workflow_runs "
-            "SET status = 'failed', finished_at = now(), error_message = %s "
-            "WHERE job_id = %s AND status = 'pending' AND started_at IS NULL",
-            (error_message, job_id),
+            "SET status = 'failed', finished_at = now(), "
+            "error_message = %(error_message)s "
+            "WHERE job_id = %(job_id)s AND status = 'pending' AND started_at IS NULL",
+            {"error_message": error_message, "job_id": job_id},
         )
         updated = cur.rowcount > 0
     if updated:
@@ -213,13 +214,15 @@ def get_latest_job():
 
 
 def mark_job_failed(conn, job_id: int, error_message: str) -> None:
-    with conn, conn.cursor() as cur:
+    with conn.cursor() as cur:
         cur.execute(
             "UPDATE workflow_runs "
-            "SET status = 'failed', finished_at = now(), error_message = %s "
-            "WHERE job_id = %s AND status IN ('pending', 'running')",
-            (error_message, job_id),
+            "SET status = 'failed', finished_at = now(), "
+            "error_message = %(error_message)s "
+            "WHERE job_id = %(job_id)s AND status IN ('pending', 'running')",
+            {"error_message": error_message, "job_id": job_id},
         )
+    conn.commit()
 
 
 def stop_job_unit(unit_name: str) -> None:
@@ -387,8 +390,8 @@ def submit():
 def stop(job_id):
     with get_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
         cur.execute(
-            "SELECT job_id, status FROM workflow_runs WHERE job_id = %s",
-            (job_id,),
+            "SELECT job_id, status FROM workflow_runs WHERE job_id = %(job_id)s",
+            {"job_id": job_id},
         )
         row = cur.fetchone()
         if not row:
@@ -428,8 +431,8 @@ def status(job_id):
                 "SELECT job_id, dataset_name, dataset_url, model_name, status, "
                 "       created_at, started_at, finished_at, "
                 "       results_csv_path, error_message, notes "
-                "FROM workflow_runs WHERE job_id = %s",
-                (job_id,),
+                "FROM workflow_runs WHERE job_id = %(job_id)s",
+                {"job_id": job_id},
             )
             row = cur.fetchone()
             if not row:
@@ -446,8 +449,8 @@ def api_status(job_id):
             cur.execute(
                 "SELECT status, created_at, started_at, finished_at, "
                 "       error_message, results_csv_path, image_count "
-                "FROM workflow_runs WHERE job_id = %s",
-                (job_id,),
+                "FROM workflow_runs WHERE job_id = %(job_id)s",
+                {"job_id": job_id},
             )
             row = cur.fetchone()
             if not row:
@@ -456,8 +459,8 @@ def api_status(job_id):
 
             cur.execute(
                 "SELECT status, COUNT(*) "
-                "FROM job_manifest WHERE job_id = %s GROUP BY status",
-                (job_id,),
+                "FROM job_manifest WHERE job_id = %(job_id)s GROUP BY status",
+                {"job_id": job_id},
             )
             counts = {s: c for s, c in cur.fetchall()}
 
@@ -497,8 +500,8 @@ def api_status(job_id):
 def download(job_id):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT results_csv_path FROM workflow_runs WHERE job_id = %s",
-            (job_id,),
+            "SELECT results_csv_path FROM workflow_runs WHERE job_id = %(job_id)s",
+            {"job_id": job_id},
         )
         row = cur.fetchone()
 
@@ -518,8 +521,13 @@ def download(job_id):
         try:
             with get_conn() as conn, conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE workflow_runs SET results_csv_path = %s WHERE job_id = %s",
-                    (str(download_path), job_id),
+                    "UPDATE workflow_runs "
+                    "SET results_csv_path = %(results_csv_path)s "
+                    "WHERE job_id = %(job_id)s",
+                    {
+                        "results_csv_path": str(download_path),
+                        "job_id": job_id,
+                    },
                 )
         except psycopg2.Error:
             pass

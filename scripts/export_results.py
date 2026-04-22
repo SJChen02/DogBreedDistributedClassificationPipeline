@@ -69,7 +69,7 @@ SELECT_SQL = """
            m.true_location
       FROM job_manifest m
  LEFT JOIN inference_results r ON r.manifest_id = m.manifest_id
-     WHERE m.job_id = %s
+     WHERE m.job_id = %(job_id)s
   ORDER BY m.manifest_id
 """
 
@@ -166,8 +166,8 @@ def main() -> int:
         # Sanity-check the job exists and advise if it's not completed.
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT status FROM workflow_runs WHERE job_id = %s",
-                (args.job_id,),
+                "SELECT status FROM workflow_runs WHERE job_id = %(job_id)s",
+                {"job_id": args.job_id},
             )
             row = cur.fetchone()
             if row is None:
@@ -182,7 +182,7 @@ def main() -> int:
         # Server-side cursor: streaming read.
         with conn.cursor(name=f"export_job_{args.job_id}") as cur:
             cur.itersize = args.itersize
-            cur.execute(SELECT_SQL, (args.job_id,))
+            cur.execute(SELECT_SQL, {"job_id": args.job_id})
             with output_path.open("w", encoding="utf-8", newline="") as fh:
                 if args.format == "csv":
                     n = write_csv(fh, cur)
@@ -193,9 +193,13 @@ def main() -> int:
         with conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE workflow_runs SET results_csv_path = %s "
-                    "WHERE job_id = %s",
-                    (str(output_path), args.job_id),
+                    "UPDATE workflow_runs "
+                    "SET results_csv_path = %(results_csv_path)s "
+                    "WHERE job_id = %(job_id)s",
+                    {
+                        "results_csv_path": str(output_path),
+                        "job_id": args.job_id,
+                    },
                 )
     except psycopg2.Error as e:
         print(f"error: DB operation failed: {e}", file=sys.stderr)
