@@ -23,7 +23,7 @@ inputs:
       position: 2
   model_name:
     type: string
-    doc: "Supported torchvision model registry key (e.g. vit_h_14_imagenet1k_swag_e2e_v1)."
+    doc: "Supported torchvision model registry key (e.g. convnext_large_imagenet1k_v1)."
     inputBinding:
       position: 3
   spark_master:

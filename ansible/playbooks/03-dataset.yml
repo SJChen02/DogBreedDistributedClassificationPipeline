@@ -256,7 +256,7 @@
         {{ dataset_root }}/
         {{ ansible_user }}@{{ hostvars[item].ansible_host }}:{{ dataset_root }}/
       loop: "{{ rsync_targets }}"
-      async: 43200        # up to 12 hours per target
+      async: 86400        # up to 24 hours per target
       poll: 0             # fire-and-return: all three launch concurrently
       register: rsync_jobs
 

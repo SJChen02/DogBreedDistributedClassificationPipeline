@@ -8,6 +8,7 @@ Progress is polled from the DB; there is no in-memory job registry.
 Routes:
   GET  /                   submission form (or redirect to live job)
   POST /submit             launch cwltool, redirect to /status/<id>
+  POST /stop/<id>          stop the transient unit and mark the job failed
   GET  /status/<id>        rendered status page
   GET  /api/status/<id>    JSON for JS polling
   GET  /download/<id>      stream results CSV
@@ -43,10 +44,6 @@ SUPPORTED_MODELS = {
         "display_name": "convnext_large",
         "display_weights": "imagenet1k v1",
     },
-    "vit_h_14_imagenet1k_swag_e2e_v1": {
-        "display_name": "vit_h_14",
-        "display_weights": "imagenet1k swag e2e v1",
-    },
 }
 
 
@@ -65,7 +62,6 @@ def inject_monitoring_urls():
     base_host = request.host.split(":")[0]
     return {
         "grafana_url": f"http://{base_host}:3000/d/rYdddlPWk/node-exporter-full?orgId=1&from=now-24h&to=now&refresh=1m",
-        "default_model_name": FORM_DEFAULTS["model_name"],
         "format_model_label": format_model_label,
     }
 
@@ -83,7 +79,7 @@ DATASETS_ROOT   = "/opt/datasets"
 FORM_DEFAULTS = {
     "dataset_name": "lextoumbourou_dogs-world",
     "dataset_url":  "https://www.kaggle.com/datasets/lextoumbourou/dogs-world",
-    "model_name":   "vit_h_14_imagenet1k_swag_e2e_v1",
+    "model_name":   "convnext_large_imagenet1k_v1",
     "notes":        "",
     "limit":        "",
 }
@@ -114,6 +110,21 @@ def get_conn():
         dbname=env["DB_NAME"], user=env["DB_USER"],
         password=env["DB_PASSWORD"],
     )
+
+
+def unit_file_for(job_id: int) -> Path:
+    return WEBUI_LOG_DIR / f"webui-{job_id}.unit"
+
+
+def write_unit_name(job_id: int, unit_name: str) -> None:
+    unit_file_for(job_id).write_text(f"{unit_name}\n", encoding="utf-8")
+
+
+def read_unit_name(job_id: int) -> str | None:
+    try:
+        return unit_file_for(job_id).read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
 
 
 def read_log_tail(log_path: Path, lines: int = LOG_TAIL_LINES) -> list[str]:
@@ -200,6 +211,26 @@ def get_latest_job():
     return dict(row) if row else None
 
 
+def mark_job_failed(conn, job_id: int, error_message: str) -> None:
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE workflow_runs "
+            "SET status = 'failed', finished_at = now(), error_message = %s "
+            "WHERE job_id = %s AND status IN ('pending', 'running')",
+            (error_message, job_id),
+        )
+
+
+def stop_job_unit(unit_name: str) -> None:
+    subprocess.run(
+        ["sudo", "-n", "systemctl", "stop", unit_name],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
 # --- validation -------------------------------------------------------------
 def validate_form(form):
     """Cheap obvious-mistake rejection; pipeline is the real validator."""
@@ -283,6 +314,7 @@ def submit():
     # Launch the pipeline as its own systemd unit. See flask_ui_spec.md for
     # why start_new_session=True is NOT sufficient under systemd.
     unit_ts = int(time.time())
+    unit_name = f"eda2cw-job-{unit_ts}"
     tmp_log = WEBUI_LOG_DIR / f"webui-pending-{unit_ts}.log"
     # --uid/--gid=almalinux: run the unit as almalinux, not root. The pipeline
     # SSHes into worker-01 inside prepare_manifest and must use almalinux's
@@ -292,12 +324,11 @@ def submit():
     cmd = [
         "sudo", "-n",
         "systemd-run",
-        f"--unit=eda2cw-job-{unit_ts}",
+        f"--unit={unit_name}",
         "--uid=almalinux",
         "--gid=almalinux",
         f"--property=StandardOutput=append:{tmp_log}",
         f"--property=StandardError=append:{tmp_log}",
-        "--property=RuntimeMaxSec=25h",
         CWLTOOL_BIN,
         "--outdir", str(CWL_OUTPUT_DIR),
         WORKFLOW_FILE,
@@ -343,7 +374,48 @@ def submit():
     except OSError:
         pass   # file may not exist yet on very fast launches; harmless
 
+    try:
+        write_unit_name(new_id, unit_name)
+    except OSError:
+        pass
+
     return redirect(url_for("status", job_id=new_id))
+
+
+@app.route("/stop/<int:job_id>", methods=["POST"])
+def stop(job_id):
+    with get_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+        cur.execute(
+            "SELECT job_id, status FROM workflow_runs WHERE job_id = %s",
+            (job_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            abort(404)
+
+    run_status = row["status"]
+    if run_status not in ("pending", "running"):
+        return redirect(url_for("status", job_id=job_id))
+
+    unit_name = read_unit_name(job_id)
+    stop_error = None
+    if unit_name:
+        try:
+            stop_job_unit(unit_name)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            detail = getattr(e, "stderr", "") or getattr(e, "stdout", "") or str(e)
+            stop_error = detail.strip()[:500]
+    else:
+        stop_error = "No transient unit record found for this job."
+
+    reason = "Stopped manually from web UI."
+    if stop_error:
+        reason = f"{reason} systemctl stop detail: {stop_error}"
+
+    with get_conn() as conn:
+        mark_job_failed(conn, job_id, reason)
+
+    return redirect(url_for("status", job_id=job_id))
 
 
 @app.route("/status/<int:job_id>")
@@ -395,7 +467,7 @@ def api_status(job_id):
 
     now = datetime.now(timezone.utc)
     end_time = finished if finished else now
-    elapsed_s = (end_time - started).total_seconds() if started else 0
+    elapsed_s = (end_time - created).total_seconds() if created else 0
 
     # For failed runs, include tail of the per-job log for display.
     log_tail = []

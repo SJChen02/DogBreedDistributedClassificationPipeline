@@ -33,7 +33,7 @@
         url: "{{ spark_url }}"
         dest: "/tmp/{{ spark_archive }}"
         mode: '0644'
-      async: 1800
+      async: 3600
       poll: 30
       when: not spark_installed.stat.exists
 

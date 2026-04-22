@@ -29,7 +29,8 @@
 #       /opt/eda2cw/scripts/inference.py \
 #       --job-id 1 \
 #       --dataset-root /opt/datasets/lextoumbourou_dogs-world \
-#       --model-name vit_h_14_imagenet1k_swag_e2e_v1
+#       --model-name convnext_large_imagenet1k_v1 \
+#       --tta-mode multiscale_10crop
 
 import argparse
 import os
@@ -47,6 +48,7 @@ from pyspark import SparkConf, SparkContext
 DB_ENV_FILE = "/etc/eda2cw/db.env"
 DEFAULT_TORCH_HOME = "/opt/torch-cache"
 DEFAULT_PARTITIONS = 300
+DEFAULT_TTA_MODE = "multiscale_10crop"
 
 MODEL_SPECS = {
     "resnet50_imagenet1k_v2": {
@@ -55,6 +57,7 @@ MODEL_SPECS = {
         "display_name": "resnet50",
         "display_weights": "imagenet1k v2",
         "default_batch_size": 8,
+        "tta_resize_scales": [232, 288],
     },
     "convnext_large_imagenet1k_v1": {
         "builder": "convnext_large",
@@ -62,16 +65,11 @@ MODEL_SPECS = {
         "display_name": "convnext_large",
         "display_weights": "imagenet1k v1",
         "default_batch_size": 2,
-    },
-    "vit_h_14_imagenet1k_swag_e2e_v1": {
-        "builder": "vit_h_14",
-        "weights_enum": "ViT_H_14_Weights.IMAGENET1K_SWAG_E2E_V1",
-        "display_name": "vit_h_14",
-        "display_weights": "imagenet1k swag e2e v1",
-        "default_batch_size": 1,
+        "tta_resize_scales": [232, 288],
     },
 }
-DEFAULT_MODEL_NAME = "vit_h_14_imagenet1k_swag_e2e_v1"
+DEFAULT_MODEL_NAME = "convnext_large_imagenet1k_v1"
+SUPPORTED_TTA_MODES = ("none", "10crop", "multiscale_10crop")
 
 
 # ---------------------------------------------------------------------------
@@ -95,6 +93,31 @@ def resolve_model_spec(model_name: str) -> dict:
 def format_model_label(model_name: str) -> str:
     spec = resolve_model_spec(model_name)
     return f"{spec['display_name']} ({spec['display_weights']})"
+
+
+def tta_resize_scales(model_name: str, tta_mode: str) -> list[int]:
+    spec = resolve_model_spec(model_name)
+    base_scales = list(spec["tta_resize_scales"])
+    if tta_mode == "none":
+        return []
+    if tta_mode == "10crop":
+        return base_scales[:1]
+    if tta_mode == "multiscale_10crop":
+        return base_scales
+    raise ValueError(f"unsupported tta_mode '{tta_mode}'")
+
+
+def tta_views_per_image(model_name: str, tta_mode: str) -> int:
+    if tta_mode == "none":
+        return 1
+    return 10 * len(tta_resize_scales(model_name, tta_mode))
+
+
+def describe_tta(model_name: str, tta_mode: str) -> str:
+    if tta_mode == "none":
+        return "single center-crop inference"
+    scales = ", ".join(str(s) for s in tta_resize_scales(model_name, tta_mode))
+    return f"{tta_views_per_image(model_name, tta_mode)} views/image across resize scales [{scales}]"
 
 
 def positive_int(value: str) -> int:
@@ -123,6 +146,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model-name", default=DEFAULT_MODEL_NAME,
                    choices=supported_model_keys(),
                    help="Which pretrained torchvision classifier to use.")
+    p.add_argument("--tta-mode", default=DEFAULT_TTA_MODE,
+                   choices=SUPPORTED_TTA_MODES,
+                   help="Inference-time augmentation mode. "
+                        "'multiscale_10crop' runs 10-crop TTA at two resize "
+                        "scales and averages probabilities across all views.")
     p.add_argument("--torch-home", default=DEFAULT_TORCH_HOME,
                    help="TORCH_HOME on workers; weights cached here by 09-models.yml.")
     args = p.parse_args()
@@ -157,7 +185,8 @@ def connect(cfg: dict):
 def make_infer_partition(dataset_root: str,
                          torch_home: str,
                          batch_size: int,
-                         model_name: str):
+                         model_name: str,
+                         tta_mode: str):
     """Factory that closes over config and returns the mapPartitions callable."""
     model_spec = resolve_model_spec(model_name)
 
@@ -167,18 +196,67 @@ def make_infer_partition(dataset_root: str,
         import torch
         from PIL import Image
         from torchvision.models import get_model, get_weight
+        from torchvision.transforms import functional as F
 
         torch.set_num_threads(1)  # one thread per Spark task; avoids BLAS oversubscription
 
         weights = get_weight(model_spec["weights_enum"])
         categories = weights.meta["categories"]
         preprocess = weights.transforms()
+        mean = list(preprocess.mean)
+        std = list(preprocess.std)
+        interpolation = preprocess.interpolation
+        crop_size = int(
+            preprocess.crop_size[0]
+            if isinstance(preprocess.crop_size, (list, tuple))
+            else preprocess.crop_size
+        )
+        active_tta_scales = tta_resize_scales(model_name, tta_mode)
 
         model = get_model(model_spec["builder"], weights=weights)
         model.eval()
 
+        def build_tta_views(image):
+            view_tensors = []
+            for resize_scale in active_tta_scales:
+                resized = F.resize(
+                    image,
+                    resize_scale,
+                    interpolation=interpolation,
+                    antialias=True,
+                )
+                for crop in F.five_crop(resized, crop_size):
+                    tensor = F.pil_to_tensor(crop).to(dtype=torch.float32).div_(255.0)
+                    view_tensors.append(F.normalize(tensor, mean=mean, std=std))
+
+                flipped = F.hflip(resized)
+                for crop in F.five_crop(flipped, crop_size):
+                    tensor = F.pil_to_tensor(crop).to(dtype=torch.float32).div_(255.0)
+                    view_tensors.append(F.normalize(tensor, mean=mean, std=std))
+            return view_tensors
+
         def run_batch(batch_records):
             """batch_records: [(manifest_id, relative_path), ...] of size <= batch_size."""
+            if tta_mode != "none":
+                # TTA multiplies each image into 10 or 20 views. Run one image at a time
+                # so worker memory stays bounded regardless of outer Spark batch size.
+                for mid, rel in batch_records:
+                    abs_path = os.path.join(dataset_root, rel)
+                    try:
+                        with Image.open(abs_path) as im:
+                            rgb = im.convert("RGB")
+                            view_batch = torch.stack(build_tta_views(rgb))
+                        with torch.no_grad():
+                            logits = model(view_batch)
+                            probs = torch.softmax(logits, dim=1)
+                            avg_probs = probs.mean(dim=0)
+                            conf, cls = torch.max(avg_probs, dim=0)
+                        yield (mid, "ok", categories[int(cls)], float(conf), None)
+                    except Exception as e:  # noqa: BLE001
+                        yield (mid, "fail", None, None,
+                               f"tta: {type(e).__name__}: {e}"[:500])
+                return
+
             tensors, valid_indices, per_index_err = [], [], {}
 
             for idx, (_mid, rel) in enumerate(batch_records):
@@ -335,6 +413,7 @@ def main() -> int:
     print(
         f"[inference] job {args.job_id}: model={model_spec['key']} "
         f"({format_model_label(args.model_name)}), "
+        f"tta={args.tta_mode} ({describe_tta(args.model_name, args.tta_mode)}), "
         f"{len(manifest)} pending images, {args.partitions} partitions, "
         f"inner batch {args.batch_size}",
         file=sys.stderr,
@@ -354,6 +433,7 @@ def main() -> int:
             torch_home=args.torch_home,
             batch_size=args.batch_size,
             model_name=args.model_name,
+            tta_mode=args.tta_mode,
         )
         results = rdd.mapPartitions(infer_fn).collect()
     except Exception:

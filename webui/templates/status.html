@@ -27,7 +27,7 @@
     <dt>Created</dt>   <dd id="t-created">{{ job.created_at }}</dd>
     <dt>Started</dt>   <dd id="t-started">{{ job.started_at or '-' }}</dd>
     <dt>Finished</dt>  <dd id="t-finished">{{ job.finished_at or '-' }}</dd>
-    <dt>Elapsed</dt>   <dd id="t-elapsed">-</dd>
+    <dt>Total elapsed</dt>   <dd id="t-elapsed">-</dd>
   </dl>
 </section>
 
@@ -129,5 +129,3 @@ refresh();
 </script>
 
 {% endblock %}
-
-{% block footer_model %}Using model: {{ format_model_label(job.model_name) }}{% endblock %}

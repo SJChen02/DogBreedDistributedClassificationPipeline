@@ -96,6 +96,25 @@
         enabled: true
         daemon_reload: true
 
+    # The app tree copy and unit-file copy both notify the restart handler.
+    # We must flush handlers BEFORE the smoke check, otherwise gunicorn may
+    # still be serving the old app.py in memory while Jinja reads the newly
+    # copied templates from disk. That exact mismatch produces false 500s
+    # during validation after template-only or app-only changes.
+    - name: Flush pending web UI restarts before smoke check
+      ansible.builtin.meta: flush_handlers
+
+    # On this repo the web UI tree is copied from a Windows-backed workspace,
+    # and we have already seen cases where Ansible's change detection does not
+    # trigger a handler even though the on-host gunicorn workers are still
+    # serving an older app.py while new templates are on disk. An explicit
+    # restart here keeps deploy behavior deterministic.
+    - name: Restart eda2cw-webui to load the latest app code
+      ansible.builtin.systemd:
+        name: eda2cw-webui
+        state: restarted
+        daemon_reload: true
+
     # ---------- smoke check ----------
     - name: Wait briefly for gunicorn to bind :5000
       ansible.builtin.wait_for:

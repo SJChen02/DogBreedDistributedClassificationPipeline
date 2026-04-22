@@ -11,7 +11,6 @@
 # Current supported set:
 #   - resnet50_imagenet1k_v2
 #   - convnext_large_imagenet1k_v1
-#   - vit_h_14_imagenet1k_swag_e2e_v1
 #
 # Important scope boundary:
 #   - This playbook only caches torchvision models. OpenCLIP / EVA-CLIP are
@@ -71,9 +70,6 @@
       - key: convnext_large_imagenet1k_v1
         builder: convnext_large
         weight_enum: ConvNeXt_Large_Weights.IMAGENET1K_V1
-      - key: vit_h_14_imagenet1k_swag_e2e_v1
-        builder: vit_h_14
-        weight_enum: ViT_H_14_Weights.IMAGENET1K_SWAG_E2E_V1
 
   tasks:
     - name: Cache {{ item.key }} on worker-01
@@ -152,9 +148,6 @@
       - key: convnext_large_imagenet1k_v1
         builder: convnext_large
         weight_enum: ConvNeXt_Large_Weights.IMAGENET1K_V1
-      - key: vit_h_14_imagenet1k_swag_e2e_v1
-        builder: vit_h_14
-        weight_enum: ViT_H_14_Weights.IMAGENET1K_SWAG_E2E_V1
 
   tasks:
     - name: Load {{ item.key }} from local cache

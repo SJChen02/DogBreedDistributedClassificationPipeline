@@ -14,7 +14,7 @@
 #           /opt/eda2cw/cwl/workflows/inputs.smoke.yml
 
 dataset_name: dogs-world
-model_name: vit_h_14_imagenet1k_swag_e2e_v1
+model_name: convnext_large_imagenet1k_v1
 dataset_url: https://www.kaggle.com/datasets/lextoumbourou/dogs-world
 notes: "CWL smoke test (100 images)"
 dataset_root: /opt/datasets/lextoumbourou_dogs-world
