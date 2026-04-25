@@ -1,26 +1,5 @@
 ---
-# Application venv on host + deploy pipeline scripts.
-#
-# Creates /opt/eda2cw-venv with psycopg2-binary pinned, and deploys the
-# host-side pipeline scripts (create_job.py, import_manifest.py) under
-# /opt/eda2cw/scripts/. Also deploys prepare_manifest.py to worker-01,
-# which is where it actually runs.
-#
-# Why a dedicated venv (not system python, not cwl-venv):
-#   - cwltool is tightly version-pinned (3.1.20240708091337); mixing DB
-#     deps into that venv risks transitive conflicts on its next upgrade.
-#   - System python3-psycopg2 version drifts with AlmaLinux minor updates;
-#     no pin, no reproducibility.
-#   - A role-scoped venv ("application-layer scripts that touch Postgres")
-#     leaves room for Flask / SQLAlchemy / exporter deps later without
-#     disturbing cwltool or pytorch.
-#
-# psycopg2-binary vs psycopg2:
-#   - -binary ships a precompiled wheel, so we avoid pulling in
-#     libpq-devel + gcc just to build a driver. Acceptable for app use.
-#
-# Version pin: 2.9.9 — stable, long-standing, Python 3.9+ compatible
-# (AlmaLinux 9 ships python3.9).
+# Build the host app venv and deploy Python scripts.
 
 - name: Host app venv + deploy host-side pipeline scripts
   hosts: cnc
@@ -31,14 +10,11 @@
     app_root: /opt/eda2cw
     scripts_dir: /opt/eda2cw/scripts
     psycopg2_version: "2.9.9"
-    # pyspark 3.5.1 matches the Spark 3.5.x installed by 01-spark.yml. The
-    # driver imports pyspark to build the SparkConf/SparkContext; spark-submit
-    # replaces sys.path anyway, but having pyspark in the venv lets us lint /
-    # unit-test the driver without spark-submit (useful during dev).
+    # Match the pyspark package to the installed Spark version.
     pyspark_version: "3.5.1"
 
   tasks:
-    # ---------- system prerequisites ----------
+    # --- system prerequisites ---
     - name: Ensure python3 + pip are installed (needed for `python3 -m venv`)
       ansible.builtin.dnf:
         name:
@@ -46,7 +22,7 @@
           - python3-pip
         state: present
 
-    # ---------- app directory tree ----------
+    # --- app directory tree ---
     - name: Ensure /opt/eda2cw exists
       ansible.builtin.file:
         path: "{{ app_root }}"
@@ -63,12 +39,13 @@
         group: "{{ ansible_user }}"
         mode: '0755'
 
-    # ---------- virtualenv ----------
+    # --- virtualenv ---
     - name: Create virtualenv at {{ venv_path }}
       ansible.builtin.command:
         argv:
           - python3
           - -m
+          # Create the host-side app virtualenv only once.
           - venv
           - "{{ venv_path }}"
         creates: "{{ venv_path }}/bin/python"
@@ -91,7 +68,7 @@
         state: present
         virtualenv: "{{ venv_path }}"
 
-    # ---------- deploy scripts ----------
+    # --- deploy scripts ---
     - name: Deploy create_job.py to host
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/../../scripts/create_job.py"
@@ -108,9 +85,7 @@
         group: "{{ ansible_user }}"
         mode: '0755'
 
-    # inference.py is the Spark DRIVER — lives on host only. Executors
-    # receive the mapPartitions closure via Spark's code serialisation at
-    # job-submit time, so there is no worker-side deployment for it.
+    # inference.py runs on the host; Spark ships the worker closure.
     - name: Deploy inference.py to host
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/../../scripts/inference.py"
@@ -127,7 +102,7 @@
         group: "{{ ansible_user }}"
         mode: '0755'
 
-    # ---------- sanity checks ----------
+    # --- sanity checks ---
     - name: Sanity check — venv can import psycopg2
       become_user: "{{ ansible_user }}"
       ansible.builtin.command:

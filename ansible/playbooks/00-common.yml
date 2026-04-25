@@ -1,5 +1,5 @@
 ---
-# Base setup for all 5 nodes: hostnames, /etc/hosts, packages, firewall, Java
+# Base setup for every node.
 - name: Common base configuration
   hosts: all
   become: true
@@ -14,6 +14,7 @@
       ansible.builtin.blockinfile:
         path: /etc/hosts
         marker: "# {mark} ANSIBLE MANAGED - cluster hosts"
+        # Write one "<ip> <inventory-hostname>" line for every machine in the inventory.
         block: |
           {% for h in groups['all'] %}
           {{ hostvars[h].ansible_host }} {{ h }}

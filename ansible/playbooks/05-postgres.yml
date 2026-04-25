@@ -1,25 +1,5 @@
 ---
-# PostgreSQL results store on host (10.134.12.33).
-#
-# Design:
-#   - Host-only install: workers stay stateless, host concentrates orchestration
-#     (Spark master + cwltool + web UI + DB). Single source of truth for results.
-#   - Listens on the private subnet IP only (not localhost, not 0.0.0.0) so
-#     Spark workers can INSERT results over LAN.
-#   - Password generated once by Ansible's `password` lookup, persisted to
-#     /etc/eda2cw/db.env with mode 0600. Never committed to git.
-#   - Schema: three tables:
-#       workflow_runs      -- one row per pipeline submission (job_id PK)
-#       job_manifest       -- one row per image in a job (with true metadata)
-#       inference_results  -- one prediction per manifest row
-#     See viva_design_notes §13 for per-field rationale.
-#     Web UI queries these; prepare_manifest.py + Spark driver INSERT.
-#
-# Viva notes:
-#   - Chose Postgres over HDFS because results are relational metadata
-#     (breed, confidence, path), not big binary objects.
-#   - Auth limited to 10.134.12.0/24 via pg_hba.conf — defence in depth even
-#     on a private LAN.
+# Install PostgreSQL and create the pipeline schema.
 
 - name: Install and configure PostgreSQL on host
   hosts: cnc
@@ -36,7 +16,7 @@
     
 
   tasks:
-    # ---------- password bootstrap (host-side, sudo-only) ----------
+    # --- password bootstrap ---
     - name: Ensure secret dir exists on host
       ansible.builtin.file:
         path: /etc/eda2cw
@@ -47,8 +27,11 @@
 
     - name: Generate DB password on host if absent
       ansible.builtin.shell: |
+        # Make new files private by default.
         umask 077
+        # Generate random text, remove awkward symbols, and keep the first 32 characters.
         openssl rand -base64 48 | tr -d '=+/' | cut -c1-32 > /etc/eda2cw/pg_password
+        # Lock the password file back to root-only access.
         chmod 0600 /etc/eda2cw/pg_password
         chown root:root /etc/eda2cw/pg_password
       args:
@@ -65,7 +48,7 @@
         pg_db_password: "{{ pg_password_slurp.content | b64decode | trim }}"
       no_log: true
       
-    # ---------- install ----------
+    # --- install ---
     - name: Install PostgreSQL server + Python client binding
       ansible.builtin.dnf:
         name:
@@ -80,10 +63,11 @@
       register: pg_initdb_marker
 
     - name: Initialise the Postgres data directory
+      # Create the default PostgreSQL data files the first time this host is provisioned.
       ansible.builtin.command: /usr/bin/postgresql-setup --initdb
       when: not pg_initdb_marker.stat.exists
 
-    # ---------- configure ----------
+    # --- configure ---
     - name: Configure postgresql.conf listen address
       ansible.builtin.lineinfile:
         path: "{{ pg_data_dir }}/postgresql.conf"
@@ -108,9 +92,7 @@
         state: present
       notify: restart postgresql
 
-    # pg_hba.conf: replace the stock file with our own. Explicitly allow
-    # local unix socket as peer (for ansible to act as postgres), loopback
-    # as md5, and the 10.134.12.0/24 subnet as md5 for the app user.
+    # Replace pg_hba.conf with the host and subnet rules we need.
     - name: Write pg_hba.conf (peer for local, md5 from LAN)
       ansible.builtin.copy:
         dest: "{{ pg_data_dir }}/pg_hba.conf"
@@ -125,7 +107,7 @@
           host    all             all             ::1/128                 md5
       notify: restart postgresql
 
-    # ---------- enable + start ----------
+    # --- enable + start ---
     - name: Enable and start postgresql service
       ansible.builtin.systemd:
         name: postgresql
@@ -135,7 +117,7 @@
     - name: Flush handlers so any config-change restart happens before we use psql
       ansible.builtin.meta: flush_handlers
 
-    # ---------- database + user + schema ----------
+    # --- database + schema ---
     - name: Create application database
       become_user: postgres
       community.postgresql.postgresql_db:
@@ -159,9 +141,7 @@
         privs: ALL
         state: present
 
-    # Schema rebuild: DROP-and-recreate is safe here because the DB has no
-    # production data yet. Going forward, any breaking schema change will
-    # need a proper migration (see viva notes § 13 for rationale).
+    # Rebuild the schema from scratch for this coursework setup.
     - name: Drop pre-existing tables (safe — DB has no real runs yet)
       become_user: postgres
       community.postgresql.postgresql_query:
@@ -228,11 +208,7 @@
           CREATE INDEX ix_results_manifest
             ON inference_results (manifest_id);
 
-    # GRANT ALL on DATABASE only covers CONNECT/CREATE/TEMPORARY; table-level
-    # privileges are separate. Tables are owned by postgres (we created them
-    # as become_user: postgres), so without these grants the eda2cw app user
-    # gets "permission denied for table workflow_runs" on first INSERT.
-    # ALTER DEFAULT PRIVILEGES covers objects created in future reprovisions.
+    # Grant the app user table and sequence access.
     - name: Grant table privileges on public schema to app user
       become_user: postgres
       community.postgresql.postgresql_privs:
@@ -277,7 +253,7 @@
         privs: USAGE,SELECT,UPDATE
         state: present
 
-    # ---------- env file for apps ----------
+    # --- app env file ---
     - name: Loosen secret dir mode so db.env is group-readable
       ansible.builtin.file:
         path: "{{ env_file_dir }}"
@@ -293,7 +269,7 @@
         group: "{{ ansible_user }}"
         mode: '0640'
         content: |
-          # Generated by ansible - do not edit by hand.
+          # Generated by Ansible.
           DB_HOST=127.0.0.1
           DB_PORT=5432
           DB_NAME={{ pg_db_name }}
@@ -301,7 +277,7 @@
           DB_PASSWORD={{ pg_db_password }}
       no_log: true
 
-    # ---------- connectivity sanity check ----------
+    # --- connectivity check ---
     - name: Sanity check - postgres listens on the expected address
       ansible.builtin.wait_for:
         host: "127.0.0.1"
@@ -340,6 +316,7 @@
           - "-d"
           - "eda2cw"
           - "-tAc"
+          # Run one simple query and print only the result text.
           - "SELECT 'DB OK'"
       register: psql_check
       changed_when: false

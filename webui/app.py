@@ -49,6 +49,7 @@ SUPPORTED_MODELS = {
 
 
 def format_model_label(model_name: str) -> str:
+    # Convert an internal model key into the label shown in the UI.
     spec = SUPPORTED_MODELS.get(model_name)
     if spec is None:
         return model_name
@@ -60,6 +61,7 @@ def format_model_label(model_name: str) -> str:
 # browser, SSH -L tunnel, VPN direct) without any hardcoded hostnames.
 @app.context_processor
 def inject_monitoring_urls():
+    # Inject shared template values for monitoring links and model labels.
     base_host = request.host.split(":")[0]
     return {
         "grafana_url": f"http://{base_host}:3000/d/rYdddlPWk/node-exporter-full?orgId=1&from=now-24h&to=now&refresh=1m",
@@ -94,6 +96,7 @@ DB_ENV_FILE = Path("/etc/eda2cw/db.env")
 
 
 def _load_db_env():
+    # Read the DB credentials file into a simple key/value dictionary.
     env = {}
     for raw in DB_ENV_FILE.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -105,6 +108,7 @@ def _load_db_env():
 
 
 def get_conn():
+    # Open one psycopg2 connection using the configured host-side DB credentials.
     env = _load_db_env()
     return psycopg2.connect(
         host=env["DB_HOST"], port=env["DB_PORT"],
@@ -114,14 +118,17 @@ def get_conn():
 
 
 def unit_file_for(job_id: int) -> Path:
+    # Return the sidecar file that stores the transient systemd unit name.
     return WEBUI_LOG_DIR / f"webui-{job_id}.unit"
 
 
 def write_unit_name(job_id: int, unit_name: str) -> None:
+    # Persist the transient systemd unit name so the stop route can find it later.
     unit_file_for(job_id).write_text(f"{unit_name}\n", encoding="utf-8")
 
 
 def read_unit_name(job_id: int) -> Optional[str]:
+    # Read the saved transient systemd unit name for one job if it exists.
     try:
         return unit_file_for(job_id).read_text(encoding="utf-8").strip() or None
     except OSError:
@@ -129,6 +136,7 @@ def read_unit_name(job_id: int) -> Optional[str]:
 
 
 def read_log_tail(log_path: Path, lines: int = LOG_TAIL_LINES) -> list[str]:
+    # Return the last few lines from the per-job log for UI error reporting.
     try:
         with open(log_path, errors="replace") as f:
             return f.readlines()[-lines:]
@@ -137,6 +145,7 @@ def read_log_tail(log_path: Path, lines: int = LOG_TAIL_LINES) -> list[str]:
 
 
 def extract_failure_message(log_lines: list[str]) -> str:
+    # Pull the most useful short error message out of recent log lines.
     for line in reversed(log_lines):
         text = line.strip()
         if not text:
@@ -152,6 +161,7 @@ def extract_failure_message(log_lines: list[str]) -> str:
 
 def reconcile_early_failure(conn, job_id: int) -> bool:
     """Flip pending->failed when CWL already permanentFailed before inference."""
+    # Detect pipeline failures that happened before inference updated the DB state.
     log_path = WEBUI_LOG_DIR / f"webui-{job_id}.log"
     log_tail = read_log_tail(log_path, 200)
     if not log_tail:
@@ -176,6 +186,7 @@ def reconcile_early_failure(conn, job_id: int) -> bool:
 
 def get_running_job_id():
     """Return job_id of an active workflow_run, or None."""
+    # Find the newest pending or running job, skipping stale early failures.
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT job_id, status FROM workflow_runs "
@@ -194,12 +205,14 @@ def get_running_job_id():
 
 
 def get_max_job_id():
+    # Return the current largest workflow_runs.job_id value.
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("SELECT COALESCE(MAX(job_id), 0) FROM workflow_runs")
         return cur.fetchone()[0]
 
 
 def get_latest_job():
+    # Fetch the most recently created workflow run for the home page summary.
     with get_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
         cur.execute(
             "SELECT job_id, dataset_name, dataset_url, model_name, status, "
@@ -214,6 +227,7 @@ def get_latest_job():
 
 
 def mark_job_failed(conn, job_id: int, error_message: str) -> None:
+    # Mark one workflow run as failed and store the reason shown in the UI.
     with conn.cursor() as cur:
         cur.execute(
             "UPDATE workflow_runs "
@@ -226,6 +240,7 @@ def mark_job_failed(conn, job_id: int, error_message: str) -> None:
 
 
 def stop_job_unit(unit_name: str) -> None:
+    # Ask systemd to stop the transient unit that owns one pipeline run.
     subprocess.run(
         ["sudo", "-n", "systemctl", "stop", unit_name],
         check=True,
@@ -238,6 +253,7 @@ def stop_job_unit(unit_name: str) -> None:
 # --- validation -------------------------------------------------------------
 def validate_form(form):
     """Cheap obvious-mistake rejection; pipeline is the real validator."""
+    # Reject clearly invalid form input before trying to launch the workflow.
     errors = {}
     name = form["dataset_name"]
     if not name:
@@ -265,6 +281,7 @@ def validate_form(form):
 # --- routes -----------------------------------------------------------------
 @app.route("/")
 def index():
+    # Show the submission form unless a live job should take over the UI.
     running = get_running_job_id()
     if running:
         return redirect(url_for("status", job_id=running))
@@ -280,6 +297,7 @@ def index():
 
 @app.route("/submit", methods=["POST"])
 def submit():
+    # Validate form input, launch the workflow unit, and redirect to its status page.
     running = get_running_job_id()
     if running:
         return redirect(url_for("status", job_id=running))
@@ -388,6 +406,7 @@ def submit():
 
 @app.route("/stop/<int:job_id>", methods=["POST"])
 def stop(job_id):
+    # Stop the transient workflow unit and mark the run as failed.
     with get_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
         cur.execute(
             "SELECT job_id, status FROM workflow_runs WHERE job_id = %(job_id)s",
@@ -424,6 +443,7 @@ def stop(job_id):
 
 @app.route("/status/<int:job_id>")
 def status(job_id):
+    # Render the HTML status page for one workflow run.
     with get_conn() as conn:
         reconcile_early_failure(conn, job_id)
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
@@ -443,6 +463,7 @@ def status(job_id):
 
 @app.route("/api/status/<int:job_id>")
 def api_status(job_id):
+    # Return JSON progress data for the polling logic on the status page.
     with get_conn() as conn:
         reconcile_early_failure(conn, job_id)
         with conn.cursor() as cur:
@@ -498,6 +519,7 @@ def api_status(job_id):
 
 @app.route("/download/<int:job_id>")
 def download(job_id):
+    # Locate the exported result file for one job and stream it to the browser.
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT results_csv_path FROM workflow_runs WHERE job_id = %(job_id)s",

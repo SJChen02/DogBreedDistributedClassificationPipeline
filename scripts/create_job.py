@@ -1,28 +1,9 @@
 #!/usr/bin/env python3
-# Mint a fresh job_id for a new pipeline run.
-#
-# Runs on the host (10.134.12.33) against loopback Postgres. This is the ONLY
-# place in the pipeline that creates a workflow_runs row — every downstream
-# step (prepare_manifest, import_manifest, inference, export_results) must be
-# handed the id this script prints.
-#
-# Design decisions:
-#   - stdout = the job_id as a bare integer, so `JOB=$(create_job.py ...)`
-#     works in shell / CWL without stdout parsing. ALL human-readable logs
-#     go to stderr.
-#   - DB credentials read from /etc/eda2cw/db.env (mode 0640 root:almalinux),
-#     the same file ansible wrote in 05-postgres.yml. No connection string
-#     on the CLI — secrets never touch argv / process list.
-#   - `INSERT ... RETURNING job_id` in one round-trip; the BIGSERIAL sequence
-#     assigns the id, we read it back. No pre-allocation, no client-side id
-#     generation.
-#   - status defaults to 'pending' via the CHECK-constrained column default;
-#     we do not set it here, so the default + CHECK are the single source of
-#     truth for the initial state.
-#
-# Usage:
-#     create_job.py --dataset dogs-world --model resnet50 \
-#                   [--dataset-url https://...] [--notes "first real run"]
+"""Create one workflow_runs row and print the new job_id.
+
+This host-side helper is the only script that inserts a new workflow_runs row
+before the rest of the pipeline starts.
+"""
 
 import argparse
 import sys
@@ -34,6 +15,7 @@ DEFAULT_ENV_FILE = Path("/etc/eda2cw/db.env")
 
 
 def parse_args() -> argparse.Namespace:
+    # Parse the workflow metadata needed to create one run row.
     p = argparse.ArgumentParser(
         description="Create a workflow_runs row and print its assigned job_id."
     )
@@ -52,6 +34,7 @@ def parse_args() -> argparse.Namespace:
 
 def load_db_env(path: Path) -> dict:
     """Parse a KEY=VALUE env file into a dict, validating required keys."""
+    # Load the database connection settings required for psycopg2.
     env: dict = {}
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -67,6 +50,7 @@ def load_db_env(path: Path) -> dict:
 
 
 def main() -> int:
+    # Validate inputs, create the run row, and print the assigned job_id.
     args = parse_args()
 
     if not args.env_file.is_file():
@@ -80,6 +64,7 @@ def main() -> int:
         return 2
 
     try:
+        # Open one direct connection to the Postgres service on the host.
         conn = psycopg2.connect(
             host=env["DB_HOST"], port=env["DB_PORT"],
             dbname=env["DB_NAME"], user=env["DB_USER"],
@@ -90,7 +75,7 @@ def main() -> int:
         return 1
 
     try:
-        # `with conn:` auto-commits on success and rolls back on exception.
+        # Commit on success, roll back on error.
         with conn:
             with conn.cursor() as cur:
                 cur.execute(

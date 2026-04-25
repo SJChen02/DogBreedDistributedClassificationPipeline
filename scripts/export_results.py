@@ -1,40 +1,9 @@
 #!/usr/bin/env python3
-# Export inference results for a job to CSV or JSONL.
-#
-# Runs on the host (10.134.12.33) against loopback Postgres. Emits one row per
-# manifest entry (LEFT JOIN — rows that failed inference appear with NULL
-# prediction and a populated error_message; rows still pending appear too so
-# the export is a faithful snapshot of the manifest at export time).
-#
-# Design decisions:
-#   - Server-side named cursor. A 313k-row COPY-in-memory is ~40 MB of Python
-#     objects; with multiple concurrent exports the host's 8 GB footprint gets
-#     uncomfortable. Named cursor streams from Postgres so peak RAM is just
-#     itersize (default 2000) rows.
-#   - JSONL (not a single JSON array). A 313k-object array requires the
-#     reader to parse the whole file before yielding the first record; JSONL
-#     is line-by-line consumable. CSV remains the default for spreadsheet /
-#     notebook workflows.
-#   - Updates workflow_runs.results_csv_path on success. This column is a
-#     deliberate schema affordance — export_results is the one place that
-#     writes it, and downstream UI / CWL steps read it to find the artifact.
-#     We still write it for JSONL exports (column name is historical; it's
-#     just "path of the canonical export file").
-#   - stdout = the absolute output path, exactly once, after the write
-#     succeeds and the DB update commits. stderr = human logs. Same shell
-#     contract as create_job.py.
-#   - Does NOT gate on workflow_runs.status. If the operator wants to export
-#     partial results mid-run (e.g. for a sanity check during a 24h capacity
-#     test), they can. A warning is printed to stderr if status != 'completed'.
-#
-# Usage:
-#     export_results.py --job-id 1 --output /tmp/job1.csv
-#     export_results.py --job-id 1 --output /tmp/job1.jsonl --format jsonl
-#
-# Columns emitted (in order):
-#   image_id, relative_path, status, predicted_breed, confidence,
-#   model_name, predicted_at, error_message,
-#   true_breeds, true_gender, true_age_months, true_location
+"""Export one job's manifest and predictions to CSV or JSONL.
+
+This host-side helper reads job_manifest plus inference_results, writes a flat
+export file, and stores the export path back on workflow_runs.
+"""
 
 import argparse
 import csv
@@ -75,6 +44,7 @@ SELECT_SQL = """
 
 
 def parse_args() -> argparse.Namespace:
+    # Parse which job to export, where to write it, and which format to use.
     p = argparse.ArgumentParser(
         description="Export inference results for a job to CSV or JSONL."
     )
@@ -91,6 +61,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_db_env(path: Path) -> dict:
+    # Load the database connection settings required for the export query.
     env: dict = {}
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -106,20 +77,22 @@ def load_db_env(path: Path) -> dict:
 
 
 def row_to_dict(row) -> dict:
+    # Convert one SQL row tuple into a named dictionary for serialization.
     d = dict(zip(COLUMNS, row))
-    # psycopg2 returns TIMESTAMPTZ as datetime and TEXT[] as list; JSON needs str.
+    # Convert DB values to JSON-safe types.
     if d["predicted_at"] is not None:
         d["predicted_at"] = d["predicted_at"].isoformat()
     return d
 
 
 def write_csv(fh, cursor) -> int:
+    # Stream query rows into one CSV file without loading them all at once.
     w = csv.writer(fh)
     w.writerow(COLUMNS)
     n = 0
     for row in cursor:
         d = row_to_dict(row)
-        # CSV can't nest — flatten list to semicolon-joined string.
+        # Flatten lists for CSV output.
         if isinstance(d["true_breeds"], list):
             d["true_breeds"] = ";".join(d["true_breeds"]) if d["true_breeds"] else ""
         w.writerow([d[c] for c in COLUMNS])
@@ -128,6 +101,7 @@ def write_csv(fh, cursor) -> int:
 
 
 def write_jsonl(fh, cursor) -> int:
+    # Stream query rows into one JSON object per line.
     n = 0
     for row in cursor:
         fh.write(json.dumps(row_to_dict(row), ensure_ascii=False))
@@ -137,6 +111,7 @@ def write_jsonl(fh, cursor) -> int:
 
 
 def main() -> int:
+    # Validate inputs, stream the export, and save the output path on the run.
     args = parse_args()
 
     if not args.env_file.is_file():
@@ -149,10 +124,12 @@ def main() -> int:
         print(f"error: failed to read env file: {e}", file=sys.stderr)
         return 2
 
+    # Ensure the destination directory exists before opening the export file.
     args.output.parent.mkdir(parents=True, exist_ok=True)
     output_path = args.output.resolve()
 
     try:
+        # Open one direct connection to Postgres for validation and streaming.
         conn = psycopg2.connect(
             host=env["DB_HOST"], port=env["DB_PORT"],
             dbname=env["DB_NAME"], user=env["DB_USER"],
@@ -163,7 +140,7 @@ def main() -> int:
         return 1
 
     try:
-        # Sanity-check the job exists and advise if it's not completed.
+        # Check the job exists before exporting.
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT status FROM workflow_runs WHERE job_id = %(job_id)s",
@@ -179,7 +156,7 @@ def main() -> int:
                 print(f"warn:  job_id={args.job_id} status={job_status} "
                       f"(exporting partial/in-flight results)", file=sys.stderr)
 
-        # Server-side cursor: streaming read.
+        # Stream rows instead of loading everything at once.
         with conn.cursor(name=f"export_job_{args.job_id}") as cur:
             cur.itersize = args.itersize
             cur.execute(SELECT_SQL, {"job_id": args.job_id})
@@ -189,7 +166,7 @@ def main() -> int:
                 else:
                     n = write_jsonl(fh, cur)
 
-        # Record the artifact path on the run.
+        # Save the export path on the run row.
         with conn:
             with conn.cursor() as cur:
                 cur.execute(

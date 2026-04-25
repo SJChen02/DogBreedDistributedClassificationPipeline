@@ -1,7 +1,5 @@
 ---
-# Install Spark on all nodes, configure master on cnc, workers on workers group.
-# Spark is installed to /opt/spark on every node; the same binary runs in
-# master or worker mode depending on which systemd unit we enable.
+# Install Spark and configure master and worker services.
 
 - name: Install Spark on all cluster nodes
   hosts: cluster
@@ -12,6 +10,7 @@
     spark_home: "/opt/spark"
     spark_user: "spark"
     spark_archive: "spark-{{ spark_version }}-bin-hadoop{{ hadoop_version }}.tgz"
+    # Build the Spark download URL from the pinned Spark and Hadoop versions.
     spark_url: "https://archive.apache.org/dist/spark/spark-{{ spark_version }}/{{ spark_archive }}"
 
   tasks:
@@ -74,11 +73,7 @@
         - "{{ spark_home }}/logs"
         - "{{ spark_home }}/work"
 
-    # Event logs are written by whoever submits a Spark job (e.g. almalinux),
-    # NOT by the spark daemon user. Putting them in /opt/spark/logs — which
-    # is spark:spark 0755 — causes "Permission denied" on the first
-    # spark-submit from any user other than spark. Separate dir, sticky
-    # bit like /tmp so each submitter can only remove their own event files.
+    # Keep event logs in a shared writable directory for spark-submit users.
     - name: Create shared event-log directory (1777, any submitter can write)
       ansible.builtin.file:
         path: /var/log/spark-events
@@ -96,6 +91,7 @@
         content: |
           #!/usr/bin/env bash
           export JAVA_HOME=/usr/lib/jvm/jre-17-openjdk
+          # Point every node at the host machine, which runs the Spark master service.
           export SPARK_MASTER_HOST={{ hostvars['host'].ansible_host }}
           export SPARK_LOG_DIR={{ spark_home }}/logs
           export SPARK_WORKER_DIR={{ spark_home }}/work
@@ -107,6 +103,7 @@
         group: "{{ spark_user }}"
         mode: '0644'
         content: |
+          # Use the host machine as the default Spark master for spark-submit jobs.
           spark.master             spark://{{ hostvars['host'].ansible_host }}:7077
           spark.eventLog.enabled   true
           spark.eventLog.dir       file:/var/log/spark-events
@@ -118,13 +115,14 @@
         owner: "{{ spark_user }}"
         group: "{{ spark_user }}"
         mode: '0644'
+        # Write one worker IP per line so Spark knows where worker daemons live.
         content: |
           {% for h in groups['workers'] %}
           {{ hostvars[h].ansible_host }}
           {% endfor %}
 
 
-# --- Master-only service on the host ---
+# --- Spark master service ---
 - name: Configure Spark master on host
   hosts: cnc
   become: true
@@ -162,13 +160,14 @@
         daemon_reload: true
 
 
-# --- Worker-only service on the workers ---
+# --- Spark worker services ---
 - name: Configure Spark workers
   hosts: workers
   become: true
   vars:
     spark_home: "/opt/spark"
     spark_user: "spark"
+    # Reuse the host node IP when building the worker's master URL.
     spark_master_host: "{{ hostvars['host'].ansible_host }}"
 
   tasks:

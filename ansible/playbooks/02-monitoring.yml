@@ -1,10 +1,7 @@
 ---
-# Monitoring stack:
-#   - node_exporter on all 5 nodes (hardware metrics on :9100)
-#   - Prometheus on host  (scrapes all node_exporters + itself, :9090)
-#   - Grafana on host     (visualises everything, :3000)
+# Install node_exporter, Prometheus, and Grafana.
 
-# --- node_exporter on every node ---
+# --- node_exporter ---
 - name: Install node_exporter on all cluster nodes
   hosts: cluster
   become: true
@@ -77,7 +74,7 @@
         daemon_reload: true
 
 
-# --- Prometheus + Grafana on host ---
+# --- Prometheus + Grafana ---
 - name: Install Prometheus and Grafana on host
   hosts: cnc
   become: true
@@ -90,7 +87,7 @@
     prometheus_url: "https://github.com/prometheus/prometheus/releases/download/v{{ prometheus_version }}/{{ prometheus_archive }}"
 
   tasks:
-    # -- Prometheus --
+    # --- Prometheus ---
     - name: Create prometheus user
       ansible.builtin.user:
         name: "{{ prometheus_user }}"
@@ -150,6 +147,7 @@
             - job_name: 'node_exporter'
               static_configs:
                 - targets:
+          # Add every cluster node as a Prometheus scrape target on port 9100.
           {% for h in groups['all'] %}
                     - '{{ hostvars[h].ansible_host }}:9100'
           {% endfor %}
@@ -184,7 +182,7 @@
         enabled: true
         daemon_reload: true
 
-    # -- Grafana --
+    # --- Grafana ---
     - name: Add Grafana yum repository
       ansible.builtin.yum_repository:
         name: grafana
@@ -206,12 +204,7 @@
         enabled: true
         daemon_reload: true
 
-    # -- Grafana anonymous read-only access --
-    # Lets the Flask UI's "Monitoring" link open Grafana with zero friction.
-    # Anyone who reaches the web UI (over ssh tunnel or UCL VPN) has already
-    # demonstrated host-reach permission; re-authenticating at Grafana adds a
-    # login prompt with no security benefit in this deployment. Viewers get
-    # dashboards, edits still require admin login.
+    # --- Grafana anonymous read-only access ---
     - name: Enable anonymous Viewer access in grafana.ini
       community.general.ini_file:
         path: /etc/grafana/grafana.ini
@@ -227,12 +220,7 @@
         - { option: org_role,   value: "Viewer" }
       notify: restart grafana
 
-    # -- Grafana provisioning (datasource + Node Exporter Full dashboard) --
-    # Codifies what used to be manual UI setup: after re-provisioning the
-    # host from scratch, Grafana comes up with Prometheus wired in and the
-    # Node Exporter Full dashboard (ID 1860) visible under "Provisioned".
-    # The Prometheus TSDB at /var/lib/prometheus is never touched — scrape
-    # history from prior runs is preserved across re-runs of this playbook.
+    # --- Grafana provisioning ---
     - name: Ensure Grafana provisioning dirs exist
       ansible.builtin.file:
         path: "{{ item }}"
@@ -263,9 +251,7 @@
         mode: '0640'
       notify: restart grafana
 
-    # Dashboard 1860 (Node Exporter Full) — ~200 panels, covers CPU/RAM/
-    # disk/net/load per instance. Downloaded once; on re-runs the stat
-    # guard keeps it idempotent so we don't refetch on every provision.
+    # Download the Node Exporter Full dashboard JSON once.
     - name: Check if Node Exporter Full dashboard already provisioned
       ansible.builtin.stat:
         path: /var/lib/grafana/dashboards/node-exporter-full.json
@@ -281,11 +267,7 @@
       when: not neef_dash.stat.exists
       notify: restart grafana
 
-    # The raw 1860 JSON references its datasource as the template variable
-    # ${DS_PROMETHEUS}. That resolves at import-time via the UI wizard, but
-    # filesystem-provisioned dashboards get no wizard — so we swap it for
-    # the literal datasource name ("Prometheus") before grafana-server loads
-    # it. Idempotent: only runs on the initial download.
+    # Replace the dashboard datasource placeholder before provisioning.
     - name: Rewrite ${DS_PROMETHEUS} placeholder to datasource name
       ansible.builtin.replace:
         path: /var/lib/grafana/dashboards/node-exporter-full.json

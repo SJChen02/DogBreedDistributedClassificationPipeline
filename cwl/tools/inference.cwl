@@ -1,10 +1,6 @@
 #!/usr/bin/env cwl-runner
-# Run distributed torchvision inference via spark-submit.
-#
-# The shell wrapper sets PYSPARK_DRIVER_PYTHON and PYSPARK_PYTHON to the
-# two disjoint venvs and builds the spark-submit command line. The selected
-# model key is threaded straight through to inference.py, which resolves it
-# via its internal torchvision registry.
+# Run the main inference step through Spark.
+# The wrapper starts spark-submit with the job_id, dataset path, and chosen model.
 cwlVersion: v1.2
 class: CommandLineTool
 
@@ -13,22 +9,22 @@ baseCommand: [/opt/eda2cw/scripts/cwl_wrappers/inference.sh]
 inputs:
   job_id_file:
     type: File
-    doc: "job_id passed through from import_manifest."
+    doc: "job_id file from import_manifest."
     inputBinding:
       position: 1
   dataset_root:
     type: string
-    doc: "Absolute path on every worker; threaded to inference.py --dataset-root."
+    doc: "Dataset folder path on every worker."
     inputBinding:
       position: 2
   model_name:
     type: string
-    doc: "Supported torchvision model registry key (e.g. convnext_large_imagenet1k_v1)."
+    doc: "Model name to use."
     inputBinding:
       position: 3
   spark_master:
     type: string?
-    doc: "Optional override for the Spark master URL. Defaults to spark://10.134.12.33:7077."
+    doc: "Optional Spark master URL override."
     inputBinding:
       position: 4
 
@@ -37,6 +33,6 @@ stdout: job_id_infer.txt
 outputs:
   job_id_file_out:
     type: File
-    doc: "Pass-through job_id File; gates export_results on inference completing."
+    doc: "The same job_id file, passed on to export_results."
     outputBinding:
       glob: job_id_infer.txt

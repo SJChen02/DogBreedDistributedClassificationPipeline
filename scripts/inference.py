@@ -1,36 +1,10 @@
 #!/usr/bin/env python3
-# Spark driver for distributed torchvision inference over a job's image manifest.
-#
-# Runs on the HOST (cnc, 10.134.12.33) via spark-submit. The driver:
-#   1. Reads DB creds from /etc/eda2cw/db.env.
-#   2. Flips workflow_runs.status pending->running, sets started_at.
-#   3. Pulls pending manifest rows for --job-id from Postgres.
-#   4. Parallelises them across Spark, runs mapPartitions(infer_batch).
-#   5. Collects (manifest_id, ok/fail, breed, confidence, error) tuples.
-#   6. Bulk-INSERTs successes into inference_results, bulk-UPDATEs job_manifest
-#      statuses ('done' or 'failed' + error_message).
-#   7. Flips workflow_runs.status to 'completed' (or 'failed' on uncaught exc).
-#
-# Supported models are intentionally limited to torchvision classification
-# builders so:
-#   - weights can be pre-cached offline by 09-models.yml,
-#   - inference transforms come from the official weights object,
-#   - output classes stay in the familiar ImageNet-1K label space.
-#
-# OpenCLIP / EVA-CLIP are not wired here yet because they are not drop-in
-# replacements: they need a different dependency stack and a different
-# prediction path (text prompts + zero-shot scoring), not just a new weight file.
-#
-# Usage (on host):
-#   export PYSPARK_DRIVER_PYTHON=/opt/eda2cw-venv/bin/python
-#   export PYSPARK_PYTHON=/opt/pytorch-venv/bin/python
-#   /opt/spark/bin/spark-submit \
-#       --master spark://10.134.12.33:7077 \
-#       /opt/eda2cw/scripts/inference.py \
-#       --job-id 1 \
-#       --dataset-root /opt/datasets/lextoumbourou_dogs-world \
-#       --model-name convnext_large_imagenet1k_v1 \
-#       --tta-mode multiscale_10crop
+"""Run distributed image inference for one job with Spark.
+
+This host-side helper fetches pending manifest rows, distributes inference
+across Spark executors with torchvision models, and writes results back to
+Postgres.
+"""
 
 import argparse
 import os
@@ -72,15 +46,15 @@ DEFAULT_MODEL_NAME = "convnext_large_imagenet1k_v1"
 SUPPORTED_TTA_MODES = ("none", "10crop", "multiscale_10crop")
 
 
-# ---------------------------------------------------------------------------
-# Model helpers
-# ---------------------------------------------------------------------------
+# --- model helpers ----------------------------------------------------------
 
 def supported_model_keys():
+    # Return the allowed model names in stable sorted order for CLI use.
     return sorted(MODEL_SPECS)
 
 
 def resolve_model_spec(model_name: str) -> dict:
+    # Validate the model name and return its configured runtime settings.
     key = model_name.strip().lower()
     if key not in MODEL_SPECS:
         raise ValueError(
@@ -91,11 +65,13 @@ def resolve_model_spec(model_name: str) -> dict:
 
 
 def format_model_label(model_name: str) -> str:
+    # Format a readable model label for logs and UI output.
     spec = resolve_model_spec(model_name)
     return f"{spec['display_name']} ({spec['display_weights']})"
 
 
 def tta_resize_scales(model_name: str, tta_mode: str) -> list[int]:
+    # Return the resize scales needed for the selected TTA mode.
     spec = resolve_model_spec(model_name)
     base_scales = list(spec["tta_resize_scales"])
     if tta_mode == "none":
@@ -108,12 +84,14 @@ def tta_resize_scales(model_name: str, tta_mode: str) -> list[int]:
 
 
 def tta_views_per_image(model_name: str, tta_mode: str) -> int:
+    # Return how many model views each image produces under the chosen TTA mode.
     if tta_mode == "none":
         return 1
     return 10 * len(tta_resize_scales(model_name, tta_mode))
 
 
 def describe_tta(model_name: str, tta_mode: str) -> str:
+    # Build a short log-friendly description of the selected TTA plan.
     if tta_mode == "none":
         return "single center-crop inference"
     scales = ", ".join(str(s) for s in tta_resize_scales(model_name, tta_mode))
@@ -121,17 +99,17 @@ def describe_tta(model_name: str, tta_mode: str) -> str:
 
 
 def positive_int(value: str) -> int:
+    # Reject CLI integer arguments that are less than one.
     parsed = int(value)
     if parsed < 1:
         raise argparse.ArgumentTypeError("must be >= 1")
     return parsed
 
 
-# ---------------------------------------------------------------------------
-# CLI + config
-# ---------------------------------------------------------------------------
+# --- CLI + config -----------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
+    # Parse the inference job settings supplied by CWL or manual runs.
     p = argparse.ArgumentParser(description="Run torchvision inference for a job.")
     p.add_argument("--job-id", type=int, required=True)
     p.add_argument("--dataset-root", required=True,
@@ -154,6 +132,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--torch-home", default=DEFAULT_TORCH_HOME,
                    help="TORCH_HOME on workers; weights cached here by 09-models.yml.")
     args = p.parse_args()
+    # Fill in the model-specific default batch size when the caller omits one.
     model_spec = resolve_model_spec(args.model_name)
     if args.batch_size is None:
         args.batch_size = model_spec["default_batch_size"]
@@ -161,6 +140,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_db_env(path: str = DB_ENV_FILE) -> dict:
+    # Load the database connection settings used by the driver process.
     env = {}
     for line in Path(path).read_text().splitlines():
         line = line.strip()
@@ -175,12 +155,11 @@ def load_db_env(path: str = DB_ENV_FILE) -> dict:
 
 
 def connect(cfg: dict):
+    # Open one psycopg2 connection using the normalized DB settings.
     return psycopg2.connect(**cfg)
 
 
-# ---------------------------------------------------------------------------
-# Executor-side worker (runs inside mapPartitions)
-# ---------------------------------------------------------------------------
+# --- executor-side worker ---------------------------------------------------
 
 def make_infer_partition(dataset_root: str,
                          torch_home: str,
@@ -188,9 +167,11 @@ def make_infer_partition(dataset_root: str,
                          model_name: str,
                          tta_mode: str):
     """Factory that closes over config and returns the mapPartitions callable."""
+    # Bind static job settings once and reuse them inside every Spark partition.
     model_spec = resolve_model_spec(model_name)
 
     def infer_partition(rows_iter):
+        # Load model state on the executor and infer one Spark partition at a time.
         os.environ["TORCH_HOME"] = torch_home
 
         import torch
@@ -211,12 +192,14 @@ def make_infer_partition(dataset_root: str,
             if isinstance(preprocess.crop_size, (list, tuple))
             else preprocess.crop_size
         )
+        # Precompute the resize scales so each image uses the same TTA plan.
         active_tta_scales = tta_resize_scales(model_name, tta_mode)
 
         model = get_model(model_spec["builder"], weights=weights)
         model.eval()
 
         def build_tta_views(image):
+            # Generate all crops and flips that will be averaged for one image.
             view_tensors = []
             for resize_scale in active_tta_scales:
                 resized = F.resize(
@@ -237,9 +220,9 @@ def make_infer_partition(dataset_root: str,
 
         def run_batch(batch_records):
             """batch_records: [(manifest_id, relative_path), ...] of size <= batch_size."""
+            # Run one small batch and yield normalized success/failure tuples.
             if tta_mode != "none":
-                # TTA multiplies each image into 10 or 20 views. Run one image at a time
-                # so worker memory stays bounded regardless of outer Spark batch size.
+                # Run one image at a time so TTA does not blow up worker memory.
                 for mid, rel in batch_records:
                     abs_path = os.path.join(dataset_root, rel)
                     try:
@@ -291,6 +274,7 @@ def make_infer_partition(dataset_root: str,
 
         buffer = []
         for row in rows_iter:
+            # Accumulate manifest rows until the executor-side batch is full.
             buffer.append(row)
             if len(buffer) >= batch_size:
                 yield from run_batch(buffer)
@@ -301,11 +285,10 @@ def make_infer_partition(dataset_root: str,
     return infer_partition
 
 
-# ---------------------------------------------------------------------------
-# Driver-side DB helpers
-# ---------------------------------------------------------------------------
+# --- driver-side DB helpers -------------------------------------------------
 
 def mark_job_running(conn, job_id: int) -> None:
+    # Mark the workflow row as running before Spark work is dispatched.
     with conn, conn.cursor() as cur:
         cur.execute(
             "UPDATE workflow_runs SET status = 'running', started_at = now() "
@@ -320,6 +303,7 @@ def mark_job_running(conn, job_id: int) -> None:
 
 
 def fetch_pending_manifest(conn, job_id: int):
+    # Fetch only manifest rows that still need inference.
     with conn.cursor() as cur:
         cur.execute(
             "SELECT manifest_id, relative_path FROM job_manifest "
@@ -335,10 +319,10 @@ def persist_results(conn, job_id: int, model_name: str, ok_rows, fail_rows):
     ok_rows:   [(manifest_id, breed, confidence), ...]
     fail_rows: [(manifest_id, error_message), ...]
     """
+    # Bulk-write inference output and update manifest row statuses.
     with conn, conn.cursor() as cur:
         if ok_rows:
-            # execute_values uses this single %s as the placeholder for the
-            # entire list of row tuples supplied in the third argument.
+            # Bulk-insert successful predictions.
             execute_values(
                 cur,
                 "INSERT INTO inference_results "
@@ -353,8 +337,7 @@ def persist_results(conn, job_id: int, model_name: str, ok_rows, fail_rows):
                 page_size=500,
             )
 
-            # Same execute_values rule here: %s stands for the VALUES table
-            # built from the Python list, not for one scalar parameter.
+            # Mark successful manifest rows as done.
             execute_values(
                 cur,
                 "UPDATE job_manifest AS m SET "
@@ -366,7 +349,7 @@ def persist_results(conn, job_id: int, model_name: str, ok_rows, fail_rows):
             )
 
         if fail_rows:
-            # Same execute_values rule here as above.
+            # Mark failed manifest rows with their error.
             execute_values(
                 cur,
                 "UPDATE job_manifest AS m SET "
@@ -379,6 +362,7 @@ def persist_results(conn, job_id: int, model_name: str, ok_rows, fail_rows):
 
 
 def mark_job_terminal(conn, job_id: int, status: str, error_message: str = None) -> None:
+    # Mark the workflow row as completed or failed once driver-side work ends.
     assert status in ("completed", "failed"), status
     with conn, conn.cursor() as cur:
         cur.execute(
@@ -394,15 +378,15 @@ def mark_job_terminal(conn, job_id: int, status: str, error_message: str = None)
         )
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+# --- main -------------------------------------------------------------------
 
 def main() -> int:
+    # Fetch pending rows, run Spark inference, and persist the final outcome.
     args = parse_args()
     model_spec = resolve_model_spec(args.model_name)
     db_cfg = load_db_env()
 
+    # Load the initial manifest snapshot before starting Spark.
     conn = connect(db_cfg)
     try:
         mark_job_running(conn, args.job_id)
@@ -429,6 +413,7 @@ def main() -> int:
         file=sys.stderr,
     )
 
+    # Configure a one-core-per-executor Spark app for stable CPU-only inference.
     conf = (SparkConf()
             .setAppName(f"eda2cw-inference-job-{args.job_id}-{model_spec['builder']}")
             .set("spark.task.maxFailures", "3")
@@ -437,6 +422,7 @@ def main() -> int:
 
     t0 = time.time()
     try:
+        # Spread manifest rows across Spark partitions and collect all results back.
         rdd = sc.parallelize(manifest, numSlices=args.partitions)
         infer_fn = make_infer_partition(
             dataset_root=args.dataset_root,
@@ -461,6 +447,7 @@ def main() -> int:
             sc.stop()
 
     elapsed = time.time() - t0
+    # Split the collected tuples into success rows and failure rows for DB writes.
     ok_rows = [(mid, breed, conf) for (mid, kind, breed, conf, _err) in results if kind == "ok"]
     fail_rows = [(mid, err) for (mid, kind, _b, _c, err) in results if kind == "fail"]
     print(f"[inference] job {args.job_id}: {len(ok_rows)} ok, {len(fail_rows)} failed, "

@@ -1,23 +1,5 @@
 ---
-# Dataset staging playbook
-#
-# My plan:
-#   1. Download the kaggle 68.5gb zip onto worker-01 with curl
-#   2. Extract the dataset on worker-01 which will take another 74gb
-#   3. Delete the downloaded zip on worker-01
-#   4. Create a dedicated SSH key on worker-01 for worker-to-worker transfer
-#   5. Authorize that key on worker-02..04
-#   6. Rsync the extracted dataset directly from worker-01 to worker-02..04
-#      (fired in parallel with async, so all three targets copy concurrently)
-#
-# Notes:
-#   - This avoids storing a second large archive on worker-02..04.
-#   - Long-running tasks (download, extract, rsync) run via async/poll so the
-#     SSH connection through the ProxyJump host does not time out.
-#   - A `.dataset_ready` marker on every worker makes reruns near-instant.
-#   - `dataset_filename` is the staged directory/archive name under
-#     `/opt/datasets/` and must be passed explicitly for the dataset being
-#     provisioned. There is no baked-in runtime dataset path.
+# Download, extract, and fan out the dataset.
 
 - name: Download and extract dataset on worker-01
   hosts: worker-01
@@ -30,6 +12,7 @@
     dataset_stage_dir: "/var/tmp/dataset-staging"
     dataset_archive: "{{ dataset_stage_dir }}/{{ dataset_dirname }}.zip"
     dataset_ready_marker: "{{ dataset_root }}/.dataset_ready"
+    # Build the curl auth option from either a raw header or a username/password pair.
     curl_auth_fragment: >-
       {% if auth_header is defined and (auth_header | trim | length > 0) -%}
       -H {{ auth_header | quote }}
@@ -88,13 +71,10 @@
         path: "{{ dataset_ready_marker }}"
       register: dataset_ready
 
-    # Async download: up to 24 hours, polled every 60s.
-    # --continue-at - lets us resume a partial archive across reruns.
-    # --speed-limit + --speed-time: if throughput drops below 1 KB/s
-    #   for 5 minutes, curl exits non-zero so --retry can restart it.
-    #   This turns "silent TCP stall" into a detectable failure.
+    # Download the archive with resume and stall detection.
     - name: Download dataset archive with curl
       ansible.builtin.shell: >-
+        # Resume partial downloads, retry network errors, and save the zip into the staging area.
         curl -fL --retry 6 --retry-delay 10 --retry-all-errors
         --speed-limit 1024 --speed-time 300
         --continue-at -
@@ -105,20 +85,20 @@
       async: 86400
       poll: 60
 
-    # Async extract via shell (the unarchive module does not support async).
-    # Up to 6 hours, polled every 30s.
+    # Extract the archive asynchronously.
     - name: Extract dataset archive
       ansible.builtin.shell: >-
+        # Unzip the downloaded archive into the final dataset directory.
         unzip -o -q {{ dataset_archive | quote }}
         -d {{ dataset_root | quote }}
       when: not dataset_ready.stat.exists
       async: 21600
       poll: 30
 
-    # Fix ownership separately (shell-based unzip extracts as root).
-    # Async with a short budget - chown -R on 74GB is a few minutes at most.
+    # Fix dataset ownership after extraction.
     - name: Chown extracted dataset to {{ ansible_user }}
       ansible.builtin.shell: >-
+        # Give the extracted files back to the normal app user after unzip ran as root.
         chown -R {{ ansible_user }}:{{ ansible_user }} {{ dataset_root | quote }}
       when: not dataset_ready.stat.exists
       async: 1800
@@ -160,6 +140,7 @@
     - name: Generate dedicated SSH key for worker-to-worker rsync
       become_user: "{{ ansible_user }}"
       ansible.builtin.shell: >-
+        # Create a separate SSH key that worker-01 will use for dataset fan-out.
         ssh-keygen -t ed25519 -N ''
         -f {{ rsync_ssh_key_path | quote }}
         -C ansible-rsync
@@ -236,7 +217,7 @@
     dataset_ready_marker: "{{ dataset_root }}/.dataset_ready"
     ansible_user_home: "/home/{{ ansible_user }}"
     rsync_ssh_key_path: "{{ ansible_user_home }}/.ssh/ansible_rsync"
-    # List of target workers that do not yet have the ready marker.
+    # Build a list of workers that still do not have the ready marker.
     rsync_targets: >-
       {{ groups['workers']
          | difference(['worker-01'])
@@ -251,6 +232,7 @@
     - name: Fire off rsync to each target worker in parallel
       become_user: "{{ ansible_user }}"
       ansible.builtin.shell: >-
+        # Copy the extracted dataset directory to each remaining worker over SSH.
         rsync -aH --partial --info=progress2
         -e "ssh -i {{ rsync_ssh_key_path }} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
         {{ dataset_root }}/
@@ -260,8 +242,7 @@
       poll: 0             # fire-and-return: all three launch concurrently
       register: rsync_jobs
 
-    # async_status must run as the same user that launched the async job,
-    # otherwise it looks in /root/.ansible_async/ instead of ~almalinux/.ansible_async/.
+    # Poll async rsync jobs as the same user that launched them.
     - name: Wait for all parallel rsyncs to complete
       become_user: "{{ ansible_user }}"
       ansible.builtin.async_status:
@@ -277,6 +258,7 @@
     - name: Touch ready marker on target workers
       become_user: "{{ ansible_user }}"
       ansible.builtin.shell: >-
+        # SSH to each target worker and create the ready marker after rsync finishes.
         ssh -i {{ rsync_ssh_key_path }}
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
         {{ ansible_user }}@{{ hostvars[item].ansible_host }}

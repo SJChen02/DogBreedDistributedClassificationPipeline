@@ -1,4 +1,5 @@
 # Example inputs - FULL dataset run (no limit).
+# Use this file when you want to run the whole dataset.
 #
 # Use this for a full-dataset run. The pipeline will enumerate every image
 # under dataset_root, spin up ~300 Spark partitions across 4 workers, and
@@ -9,8 +10,8 @@
 #
 # Run with:
 #   cwltool --outdir /opt/eda2cw/cwl/outputs \
-#           /opt/eda2cw/cwl/workflows/workflow.cwl \
-#           /opt/eda2cw/cwl/workflows/inputs.example.yml
+#           /opt/eda2cw/cwl/workflow.cwl \
+#           /opt/eda2cw/cwl/inputs.example.yml
 
 dataset_name: dogs-world
 model_name: convnext_large_imagenet1k_v1

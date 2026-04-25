@@ -1,34 +1,11 @@
 ---
-# Deploy the Flask web UI for the dog-breed pipeline on host.
-#
-# Layout after this playbook:
-#   /opt/eda2cw/webui/                      — Flask app (code, templates, static)
-#   /etc/systemd/system/eda2cw-webui.service — systemd unit (gunicorn)
-#   /etc/sudoers.d/eda2cw-webui             — narrow sudo for systemd-run
-#
-# Prereqs:
-#   - /opt/eda2cw-venv exists with flask + gunicorn + pyyaml + psycopg2-binary
-#     (install is handled by 08-host-app-venv.yml — ensure it has these pkgs)
-#   - /var/log/eda2cw/ exists (created by 11-capacity-run-prep.yml)
-#   - Postgres is running and /opt/eda2cw/.env has PG* env vars set
-#
-# Run it:
-#   ansible-playbook -i inventory.ini playbooks/12-webui.yml
-#
-# Verify afterwards:
-#   curl -s localhost:5000/ | head -20
-#   systemctl status eda2cw-webui
-#   journalctl -u eda2cw-webui -f
-#   curl -s localhost:5000/api/status/99999    # expect 404 JSON
+# Deploy the Flask web UI on the host.
 
 - name: Deploy Flask web UI
   hosts: cnc
   become: true
   vars:
-    # `{{ playbook_dir }}` is computed at runtime from the playbook's actual
-    # path on the controller, so these are portable across different
-    # controller machines (not hardcoded). But they are CONTROLLER paths —
-    # only valid as `src:` for copy/template, never as a remote command arg.
+    # These are controller-side paths used only as copy/template sources.
     webui_src:     "{{ playbook_dir }}/../../webui"
     webui_dest:    /opt/eda2cw/webui           # path ON HOST
     venv:          /opt/eda2cw-venv
@@ -38,10 +15,7 @@
     sudoers_dest:  /etc/sudoers.d/eda2cw-webui
 
   tasks:
-    # ---------- deploy app files FIRST (uploads requirements.txt too) ----------
-    # Must happen before the pip step: pip runs ON THE HOST, so it needs the
-    # requirements file at a host-local path. The simplest way to get it
-    # there is to ship the whole webui tree via `copy`.
+    # --- deploy app files ---
     - name: Ensure /opt/eda2cw/webui exists
       ansible.builtin.file:
         path: "{{ webui_dest }}"
@@ -50,7 +24,7 @@
         group: "{{ ansible_user }}"
         mode: '0755'
 
-    - name: Copy Flask app tree (incl. requirements.txt) to host
+    - name: Copy Flask app tree to host
       ansible.builtin.copy:
         src: "{{ webui_src }}/"
         dest: "{{ webui_dest }}/"
@@ -60,16 +34,18 @@
         directory_mode: '0755'
       notify: restart eda2cw-webui
 
-    # ---------- install Python deps from the on-host requirements.txt ----------
-    - name: Install web UI Python requirements into eda2cw-venv
+    # --- install Python deps ---
+    - name: Install pinned web UI Python packages into eda2cw-venv
+      # Install the web app packages directly here instead of reading a separate requirements.txt file.
       ansible.builtin.pip:
-        requirements: "{{ webui_dest }}/requirements.txt"    # HOST path
+        name:
+          - "Flask==3.0.3"
+          - "gunicorn==22.0.0"
+          - "PyYAML==6.0.2"
         virtualenv: "{{ venv }}"
         state: present
 
-    # ---------- sudoers for systemd-run ----------
-    # visudo-style check before the file is even placed — prevents a broken
-    # sudoers.d drop-in from locking out root-adjacent operations.
+    # --- sudoers for systemd-run ---
     - name: Install sudoers drop-in for systemd-run (with visudo check)
       ansible.builtin.copy:
         src: "{{ sudoers_src }}"
@@ -79,7 +55,7 @@
         mode: '0440'
         validate: 'visudo -cf %s'
 
-    # ---------- systemd unit ----------
+    # --- systemd unit ---
     - name: Install eda2cw-webui systemd unit
       ansible.builtin.copy:
         src: "{{ unit_src }}"
@@ -96,26 +72,18 @@
         enabled: true
         daemon_reload: true
 
-    # The app tree copy and unit-file copy both notify the restart handler.
-    # We must flush handlers BEFORE the smoke check, otherwise gunicorn may
-    # still be serving the old app.py in memory while Jinja reads the newly
-    # copied templates from disk. That exact mismatch produces false 500s
-    # during validation after template-only or app-only changes.
+    # Restart before validation so workers pick up the new app and templates.
     - name: Flush pending web UI restarts before smoke check
       ansible.builtin.meta: flush_handlers
 
-    # On this repo the web UI tree is copied from a Windows-backed workspace,
-    # and we have already seen cases where Ansible's change detection does not
-    # trigger a handler even though the on-host gunicorn workers are still
-    # serving an older app.py while new templates are on disk. An explicit
-    # restart here keeps deploy behavior deterministic.
+    # Force a restart so deploys stay deterministic.
     - name: Restart eda2cw-webui to load the latest app code
       ansible.builtin.systemd:
         name: eda2cw-webui
         state: restarted
         daemon_reload: true
 
-    # ---------- smoke check ----------
+    # --- smoke check ---
     - name: Wait briefly for gunicorn to bind :5000
       ansible.builtin.wait_for:
         host: 127.0.0.1

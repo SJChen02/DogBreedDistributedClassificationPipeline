@@ -1,18 +1,7 @@
 #!/usr/bin/env python3
 """
-URL Resolver - preprocesses dataset URLs before passing to Ansible.
-
-Supported sources:
-  - Kaggle dataset page:  https://www.kaggle.com/datasets/<owner>/<name>
-  - Kaggle API URL:       https://www.kaggle.com/api/v1/datasets/download/<owner>/<name>
-  - Google Drive share:   https://drive.google.com/file/d/<id>/view
-  - Google Drive direct:  https://drive.google.com/uc?id=<id>
-  - Direct HTTP/HTTPS:    any other URL (passed through as-is)
-
-Usage:
-  python3 url_resolver.py --url <url> [--kaggle-token <token>]
-
-Output: prints ansible-playbook command ready to run
+Resolve dataset URLs into the Ansible dataset-staging command.
+Supports Kaggle, Google Drive, and direct HTTP links.
 """
 
 import argparse
@@ -22,8 +11,8 @@ import os
 
 from pathlib import Path
 
-SCRIPT_DIR  = Path(__file__).resolve().parent          # scripts/
-REPO_ROOT   = SCRIPT_DIR.parent                        # EDA2cw/
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
 ANSIBLE_DIR = REPO_ROOT / "ansible"
 PLAYBOOK    = ANSIBLE_DIR / "playbooks" / "03-dataset.yml"
 INVENTORY   = ANSIBLE_DIR / "inventory.ini"
@@ -31,9 +20,9 @@ ANSIBLE_CFG = ANSIBLE_DIR / "ansible.cfg"
 
 def resolve(url: str, kaggle_token: str = "") -> dict:
     """Return dict with download_url and auth_header for the given URL."""
+    # Normalize supported dataset URLs into the variables 03-dataset.yml expects.
 
-    # --- Kaggle dataset page URL ---
-    # e.g. https://www.kaggle.com/datasets/lextoumbourou/dogs-world
+    # Kaggle dataset page URL.
     kaggle_page = re.match(
         r"https?://www\.kaggle\.com/datasets/([^/]+/[^/?#]+)", url
     )
@@ -45,7 +34,7 @@ def resolve(url: str, kaggle_token: str = "") -> dict:
             "filename": slug.replace("/", "_"),
         }
 
-    # --- Kaggle API URL (already correct format) ---
+    # Kaggle API URL.
     kaggle_api = re.match(
         r"https?://www\.kaggle\.com/api/v1/datasets/download/([^/?#]+/[^/?#]+)", url
     )
@@ -57,8 +46,7 @@ def resolve(url: str, kaggle_token: str = "") -> dict:
             "filename": slug.replace("/", "_"),
         }
 
-    # --- Google Drive share link ---
-    # e.g. https://drive.google.com/file/d/<id>/view
+    # Google Drive share link.
     gdrive_share = re.match(
         r"https?://drive\.google\.com/file/d/([^/]+)", url
     )
@@ -70,7 +58,7 @@ def resolve(url: str, kaggle_token: str = "") -> dict:
             "filename": file_id,
         }
 
-    # --- Google Drive direct uc link ---
+    # Google Drive direct link.
     gdrive_uc = re.match(r"https?://drive\.google\.com/uc", url)
     if gdrive_uc:
         return {
@@ -79,7 +67,7 @@ def resolve(url: str, kaggle_token: str = "") -> dict:
             "filename": "gdrive_dataset",
         }
 
-    # --- Direct HTTP/HTTPS (pass through) ---
+    # Direct HTTP/HTTPS link.
     return {
         "download_url": url,
         "auth_header": "",
@@ -88,6 +76,7 @@ def resolve(url: str, kaggle_token: str = "") -> dict:
 
 
 def main():
+    # Resolve one input URL and optionally run the dataset playbook immediately.
     parser = argparse.ArgumentParser(description="Resolve dataset URL for Ansible")
     parser.add_argument("--url", required=True, help="Dataset URL")
     parser.add_argument("--kaggle-token", default="", help="Kaggle API token (for Kaggle URLs)")
@@ -96,6 +85,7 @@ def main():
 
     result = resolve(args.url, args.kaggle_token)
 
+    # Build the ansible-playbook command with the resolved download variables.
     cmd = [
         "ansible-playbook",
         "-i", str(INVENTORY),
@@ -106,10 +96,12 @@ def main():
     ]
 
     if args.run:
+        # Execute the dataset playbook now using the repo-local ansible.cfg.
         print(f"[url_resolver] Running: {' '.join(cmd)}")
         env = {**os.environ, "ANSIBLE_CONFIG": str(ANSIBLE_CFG)}
         subprocess.run(cmd, cwd=str(ANSIBLE_DIR), env=env, check=True)
     else:
+        # Print the resolved command so it can be copied into a shell manually.
         print(" \\\n  ".join(cmd))
 
 if __name__ == "__main__":

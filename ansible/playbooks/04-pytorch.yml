@@ -1,17 +1,5 @@
 ---
-# PyTorch + MobileNetV2 setup on worker nodes.
-#
-# Design:
-#   - Virtualenv at /opt/pytorch-venv on each worker (isolated, reproducible).
-#   - CPU-only torch + torchvision wheels from the PyTorch CPU index
-#     (avoids ~2 GB of CUDA bloat we cannot use anyway).
-#   - MobileNetV2 weights pre-downloaded on worker-01 and rsynced to 02-04
-#     so no worker needs internet at Spark-submit time.
-#
-# Notes:
-#   - Install is long (~1-3 min per worker for ~150 MB wheels). Runs async.
-#   - Imports are sanity-checked at the end so broken installs fail loud.
-#   - Reuses the worker-01 -> worker-02..04 rsync SSH key created in 03.
+# Install the PyTorch worker environment.
 
 - name: Install PyTorch venv on all workers
   hosts: workers
@@ -19,8 +7,7 @@
   gather_facts: false
   vars:
     pytorch_venv: /opt/pytorch-venv
-    # Pin versions for reproducibility — explain in viva: "if a wheel version
-    # disappears from PyPI, the coursework still reproduces exactly."
+    # Pin versions for reproducibility.
     torch_version: "2.3.1"
     torchvision_version: "0.18.1"
     pytorch_cpu_index: "https://download.pytorch.org/whl/cpu"
@@ -44,6 +31,7 @@
         mode: '0755'
 
     - name: Create virtualenv at {{ pytorch_venv }}
+      # Build a dedicated Python environment for worker-side ML packages.
       ansible.builtin.command: python3 -m venv "{{ pytorch_venv }}"
       args:
         creates: "{{ pytorch_venv }}/bin/python"
@@ -57,8 +45,7 @@
         state: latest
         virtualenv: "{{ pytorch_venv }}"
 
-    # Long install (~150 MB of wheels + compiling extensions): async so SSH
-    # through the ProxyJump does not stall during quiet periods.
+    # Install PyTorch packages with async polling.
     - name: Install torch + torchvision (CPU wheels)
       ansible.builtin.pip:
         name:
@@ -83,6 +70,7 @@
         argv:
           - "{{ pytorch_venv }}/bin/python"
           - "-c"
+          # Import both packages and print their versions from the venv.
           - "import torch, torchvision; print('torch', torch.__version__, 'torchvision', torchvision.__version__)"
       register: pytorch_import
       changed_when: false
@@ -109,15 +97,14 @@
         group: "{{ ansible_user }}"
         mode: '0755'
 
-    # Downloads mobilenet_v2-b0353104.pth (~14 MB) from download.pytorch.org
-    # into the user's torch hub cache. Idempotent: torchvision skips when
-    # checksum matches the existing file.
+    # Warm the torch cache on worker-01.
     - name: Pre-download MobileNetV2 pretrained weights
       become_user: "{{ ansible_user }}"
       ansible.builtin.command:
         argv:
           - "{{ pytorch_venv }}/bin/python"
           - "-c"
+          # Load the model once so torchvision downloads its pretrained weights into the cache.
           - "from torchvision.models import mobilenet_v2, MobileNet_V2_Weights; mobilenet_v2(weights=MobileNet_V2_Weights.IMAGENET1K_V2)"
       register: mobilenet_download
       changed_when: "'Downloading' in (mobilenet_download.stderr | default(''))"
@@ -168,6 +155,7 @@
     - name: Fan out weights to target workers (weights are tiny, no async needed)
       become_user: "{{ ansible_user }}"
       ansible.builtin.shell: >-
+        # Copy the cached weights directory from worker-01 to each other worker.
         rsync -aH --partial
         -e "ssh -i {{ rsync_ssh_key_path }} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
         {{ torch_cache_root }}/
@@ -183,17 +171,14 @@
     pytorch_venv: /opt/pytorch-venv
 
   tasks:
-    # Loads the model with weights=None then manually loads the cached .pth.
-    # This confirms every worker can:
-    #   (a) import torchvision
-    #   (b) read the weights file from the cache dir
-    #   (c) restore the state_dict without errors
+    # Check each worker can load the cached model weights.
     - name: Load MobileNetV2 with cached weights
       become_user: "{{ ansible_user }}"
       ansible.builtin.command:
         argv:
           - "{{ pytorch_venv }}/bin/python"
           - "-c"
+          # Open the cached weights file directly and confirm the model can load it.
           - "import glob, torch; from torchvision.models import mobilenet_v2; m = mobilenet_v2(weights=None); pth = glob.glob('/home/{{ ansible_user }}/.cache/torch/hub/checkpoints/mobilenet_v2*.pth')[0]; m.load_state_dict(torch.load(pth, map_location='cpu')); m.eval(); print('MobileNetV2 OK, params:', sum(p.numel() for p in m.parameters()))"
       register: weights_check
       changed_when: false

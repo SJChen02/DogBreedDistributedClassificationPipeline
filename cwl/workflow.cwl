@@ -1,56 +1,53 @@
 #!/usr/bin/env cwl-runner
-# End-to-end dog-breed classification pipeline.
-#
-# Steps chain on File dependencies. The job_id flows through as a File
-# produced by create_job and re-emitted by import_manifest and inference.
-#
-# Parallelism inside inference is Spark's responsibility, not CWL's.
+# Main workflow for one full pipeline run.
+# It creates a job, builds the manifest, loads it, runs inference, and exports the result file.
+# The heavy parallel work happens inside the Spark inference step.
 cwlVersion: v1.2
 class: Workflow
 
 inputs:
   dataset_name:
     type: string
-    doc: "Recorded in workflow_runs.dataset_name."
+    doc: "Name recorded for this run."
   model_name:
     type: string
-    doc: "Actual inference model key and recorded workflow_runs.model_name value."
+    doc: "Model name to use for inference."
   dataset_url:
     type: string?
-    doc: "Optional source URL, recorded for provenance."
+    doc: "Optional source URL saved with the run."
   notes:
     type: string?
-    doc: "Optional free-form operator note."
+    doc: "Optional note about this run."
   dataset_root:
     type: string
-    doc: "Dataset root path on workers (e.g. /opt/datasets/lextoumbourou_dogs-world)."
+    doc: "Dataset folder path on the workers."
   worker_ip:
     type: string?
-    doc: "Optional override for the prepare_manifest hop (defaults to worker-01)."
+    doc: "Optional worker IP override for the manifest step."
   limit:
     type: int?
     doc: |
-      Optional cap on the number of images processed. Threaded to
-      prepare_manifest.py --limit N. Intended for smoke testing.
+      Optional limit on how many images to process.
+      Mainly used for smoke testing.
   spark_master:
     type: string?
-    doc: "Optional override for the Spark master URL."
+    doc: "Optional Spark master URL override."
   export_format:
     type:
       type: enum
       symbols: [csv, jsonl]
     default: csv
-    doc: "Output format for the final export."
+    doc: "Output format for the final results file."
 
 outputs:
   job_id_file:
     type: File
     outputSource: create_job/job_id_file
-    doc: "The job_id file minted by create_job."
+    doc: "File containing the job_id for this run."
   results:
     type: File
     outputSource: export_results/results
-    doc: "The final per-image export (results-<job_id>.{csv,jsonl})."
+    doc: "Final per-image results file."
 
 steps:
 

@@ -1,4 +1,5 @@
 # Example inputs - 100-image smoke test.
+# Use this file when you want a quick small test run.
 #
 # Exercises the full CWL DAG end-to-end (create_job -> prepare_manifest ->
 # import_manifest -> inference -> export_results) but caps manifest size at
@@ -10,8 +11,8 @@
 #
 # Run with:
 #   cwltool --outdir /opt/eda2cw/cwl/outputs \
-#           /opt/eda2cw/cwl/workflows/workflow.cwl \
-#           /opt/eda2cw/cwl/workflows/inputs.smoke.yml
+#           /opt/eda2cw/cwl/workflow.cwl \
+#           /opt/eda2cw/cwl/inputs.smoke.yml
 
 dataset_name: dogs-world
 model_name: convnext_large_imagenet1k_v1

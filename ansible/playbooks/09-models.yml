@@ -1,27 +1,5 @@
 ---
-# Pre-cache every torchvision model that the pipeline can switch between.
-#
-# Why this playbook exists:
-#   - The web UI now lets the operator pick from a small registry of
-#     supported torchvision classifiers.
-#   - Inference must not hit the public internet at Spark-submit time.
-#   - Caching every supported model up front means switching model in the UI
-#     does not require a second provisioning pass.
-#
-# Current supported set:
-#   - resnet50_imagenet1k_v2
-#   - convnext_large_imagenet1k_v1
-#
-# Important scope boundary:
-#   - This playbook only caches torchvision models. OpenCLIP / EVA-CLIP are
-#     intentionally excluded because they are not drop-in replacements for the
-#     current inference path; they need extra dependencies and a different
-#     prediction flow.
-#
-# Cache layout:
-#   - TORCH_HOME=/opt/torch-cache on every worker.
-#   - Download once on worker-01, rsync to worker-02..04, then lock the tree
-#     back down to root:almalinux read-only.
+# Cache supported torchvision weights on every worker.
 
 - name: Ensure /opt/torch-cache exists on every worker
   hosts: workers
@@ -78,6 +56,7 @@
         argv:
           - "{{ pytorch_venv }}/bin/python"
           - "-c"
+          # Ask torchvision to build the model once so the matching weights are downloaded into TORCH_HOME.
           - >-
             from torchvision.models import get_model, get_weight;
             weights = get_weight('{{ item.weight_enum }}');
@@ -109,6 +88,7 @@
     - name: Rsync torch checkpoints directory to target workers
       become_user: "{{ ansible_user }}"
       ansible.builtin.shell: >-
+        # Copy the cached checkpoint files from worker-01 to each remaining worker.
         rsync -aH --partial
         -e "ssh -i {{ rsync_ssh_key_path }} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
         {{ torch_cache_root }}/hub/checkpoints/
@@ -156,6 +136,7 @@
         argv:
           - "{{ pytorch_venv }}/bin/python"
           - "-c"
+          # Load the model again and rely on the local TORCH_HOME cache instead of downloading.
           - >-
             from torchvision.models import get_model, get_weight;
             weights = get_weight('{{ item.weight_enum }}');

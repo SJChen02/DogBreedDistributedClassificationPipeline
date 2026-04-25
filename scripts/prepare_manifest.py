@@ -1,30 +1,9 @@
 #!/usr/bin/env python3
-# Generate a per-image manifest CSV for a dog-breed classification job.
-#
-# Runs on worker-01 (where the dataset lives) as a standalone script.
-# Enumerates image files on disk, joins against per-image metadata JSON,
-# emits a CSV that the host will COPY into the Postgres job_manifest table.
-#
-# Design decisions (see viva_design_notes.md § 13):
-#   - Filesystem is authoritative for "what images exist" — the metadata's
-#     "path" field can be stale (e.g. claims .png when file is .jpg), so we
-#     enumerate real files and look metadata up by filename stem.
-#   - true_breeds is emitted as a Postgres TEXT[] literal ({"a","b"}) so
-#     `COPY ... CSV` ingests it directly into the TEXT[] column.
-#   - Gender and age use consensus-or-NULL across identities: if all
-#     identities agree on a non-null value that's stored; disagreement or
-#     any null → NULL. Defensive for multi-dog images (empirically 0 in
-#     dogs-world, but the policy protects future datasets).
-#   - Deterministic ordering: filenames sorted before any --limit truncation
-#     so smoke tests pick the same N images every run.
-#
-# Usage:
-#     prepare_manifest.py \
-#         --job-id 1 \
-#         --dataset-root /opt/datasets/lextoumbourou_dogs-world \
-#         --out /var/tmp/manifest-1.csv
-#     [--limit N]                optional; process only the first N images
-#     [--progress-every N]       optional; log progress every N images (default 5000)
+"""Build one manifest CSV from dataset files and metadata.
+
+This worker-01 helper scans the staged dataset, joins image files with metadata
+JSON, and writes one CSV that import_manifest.py can bulk-load.
+"""
 
 import argparse
 import csv
@@ -37,6 +16,7 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
 
 def parse_args() -> argparse.Namespace:
+    # Parse dataset paths plus manifest output and progress settings.
     p = argparse.ArgumentParser(description="Build per-image manifest CSV for a pipeline run.")
     p.add_argument("--job-id", type=int, required=True,
                    help="workflow_runs.job_id this manifest belongs to")
@@ -52,7 +32,8 @@ def parse_args() -> argparse.Namespace:
 
 
 def consolidate_breeds(identities: list) -> list:
-    """Union of breeds across all identities, deduplicated, stable order."""
+    """Merge all breed labels without duplicates."""
+    # Keep the first occurrence of each breed across all listed identities.
     seen: set = set()
     result: list = []
     for identity in identities or []:
@@ -69,6 +50,7 @@ def consolidate_scalar(identities: list, key: str):
     Protects against fabricating data for multi-dog images where dogs disagree.
     For dogs-world (single-identity) this always collapses to identities[0][key].
     """
+    # Only keep scalar metadata when every identity agrees on one value.
     if not identities:
         return None
     values = [i.get(key) for i in identities]
@@ -79,7 +61,8 @@ def consolidate_scalar(identities: list, key: str):
 
 
 def extract_location(meta: dict):
-    """Prefer metadata's human-readable location_text; fall back to constructed parts."""
+    """Prefer location_text, else build a short location string."""
+    # Prefer the free-text location first, then fall back to structured parts.
     text = meta.get("location_text")
     if text and text.strip():
         return text.strip()
@@ -95,6 +78,7 @@ def format_pg_array(values: list):
     Returns None (→ empty CSV field → Postgres NULL) if list is empty.
     Elements are wrapped in double quotes with backslash + quote escapes.
     """
+    # Convert breed lists into the TEXT[] literal format expected by Postgres.
     if not values:
         return None
     parts = []
@@ -113,6 +97,7 @@ def parse_metadata(path: Path) -> dict:
 
     On JSON parse error, returns all-None fields plus an error message.
     """
+    # Parse one metadata file into the normalized manifest fields.
     try:
         with path.open("r", encoding="utf-8") as f:
             meta = json.load(f)
@@ -136,6 +121,7 @@ def parse_metadata(path: Path) -> dict:
 
 
 def main() -> int:
+    # Enumerate dataset images, merge optional metadata, and write one CSV row per image.
     args = parse_args()
 
     images_dir = args.dataset_root / "images"
@@ -152,11 +138,13 @@ def main() -> int:
         print(f"error: output directory does not exist: {args.out.parent}", file=sys.stderr)
         return 2
 
+    # Treat metadata as optional so image-only datasets still produce a manifest.
     metadata_available = metadata_dir.is_dir()
     if not metadata_available:
         print(f"warn:  metadata directory not found at {metadata_dir}; "
               f"all metadata fields will be NULL", file=sys.stderr)
 
+    # Build a deterministic image list so repeated runs produce the same CSV order.
     print(f"info:  enumerating images under {images_dir} ...", file=sys.stderr)
     t0 = time.monotonic()
     image_paths = sorted(
@@ -185,6 +173,7 @@ def main() -> int:
             image_id = image_path.stem
             relative_path = f"images/{image_path.name}"
 
+            # Default to NULL metadata until a matching JSON file is found and parsed.
             meta_fields = {
                 "true_breeds": [], "true_gender": None,
                 "true_age_months": None, "true_location": None,
@@ -205,6 +194,7 @@ def main() -> int:
             else:
                 missing_metadata += 1
 
+            # Write one manifest row in the exact column order import_manifest.py expects.
             writer.writerow([
                 args.job_id,
                 image_id,

@@ -1,28 +1,5 @@
 ---
-# Host → workers SSH trust for the runtime pipeline.
-#
-# Why this playbook exists:
-#   After provisioning, end users only reach the HOST VM (cnc, 10.134.12.33) —
-#   the controller (WSL) is a setup-time tool and is NOT in the runtime path.
-#   The host orchestrates the pipeline (cwltool, Spark master, Postgres, web UI),
-#   so every "talk to a worker" action at runtime must originate from the host,
-#   not the controller. For example, the CWL `prepare_manifest` step will be
-#   `ssh almalinux@10.134.12.83 'python3 /opt/eda2cw/scripts/prepare_manifest.py ...'`
-#   followed by `scp almalinux@10.134.12.83:/var/tmp/manifest-<job>.csv ...`.
-#
-#   That requires the host to hold a private key whose public key is trusted
-#   by `almalinux@worker-0N`. We generate a dedicated key (not a reuse of the
-#   ansible controller key) so that its scope is explicit: "host → workers,
-#   runtime only". This mirrors the existing worker-01 → worker-02..04
-#   `ansible_rsync` key pattern in 03-dataset.yml.
-#
-# Design notes:
-#   - Hostnames (worker-01, host, …) do NOT resolve — there is no DNS and no
-#     /etc/hosts entry. SSH from host to workers MUST use raw IPs, which we
-#     pull from `hostvars[...].ansible_host` in the inventory.
-#   - The key is ed25519 (short, fast, standard).
-#   - Verification is host-initiated SSH-by-IP to every worker; anything less
-#     wouldn't prove what this playbook is actually for.
+# Create host-to-worker SSH trust for runtime steps.
 
 - name: Generate dedicated host→workers SSH key on host
   hosts: cnc
@@ -44,6 +21,7 @@
     - name: Generate dedicated ed25519 key for host→workers
       become_user: "{{ ansible_user }}"
       ansible.builtin.shell: >-
+        # Create the SSH key that the host will use to connect to workers at runtime.
         ssh-keygen -t ed25519 -N ''
         -f {{ host_to_workers_key | quote }}
         -C eda2cw-host-to-workers
@@ -58,6 +36,7 @@
     - name: Seed known_hosts on host with every worker's public host key
       become_user: "{{ ansible_user }}"
       ansible.builtin.shell: >-
+        # Ask each worker for its SSH host key and append it to known_hosts.
         ssh-keyscan -H -T 10 {{ hostvars[item].ansible_host }}
         >> {{ ansible_user_home }}/.ssh/known_hosts
       loop: "{{ groups['workers'] }}"
@@ -68,6 +47,7 @@
     - name: Deduplicate known_hosts
       become_user: "{{ ansible_user }}"
       ansible.builtin.shell: >-
+        # Remove duplicate lines after multiple ssh-keyscan appends.
         sort -u {{ ansible_user_home }}/.ssh/known_hosts
         -o {{ ansible_user_home }}/.ssh/known_hosts
       changed_when: false
@@ -123,6 +103,7 @@
           - -o
           - StrictHostKeyChecking=yes
           - "{{ ansible_user }}@{{ hostvars[item].ansible_host }}"
+          # Print the worker's IPs so the next task can confirm the SSH hop reached the right machine.
           - "hostname -I"
       loop: "{{ groups['workers'] }}"
       loop_control:
