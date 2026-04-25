@@ -21,11 +21,6 @@ sl-p02*
 # Ansible retry files
 *.retry
 
-# SSH keys (important!)
-*.pem
-*.key
-*.pub
-
 # Python cache
 __pycache__/
 *.pyc
@@ -33,9 +28,9 @@ __pycache__/
 # Logs
 *.log
 
-# Dataset (very important for you)
+# Dataset 
 *.zip
 dataset/
 
-# Postgres password cache (ansible lookup generates this on the controller)
+# Postgres password cache 
 /tmp/eda2cw_pg_password
