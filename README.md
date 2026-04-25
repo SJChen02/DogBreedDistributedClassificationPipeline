@@ -29,8 +29,9 @@ Terraform**: creates the VMs
 
 
 
-**How to use/set up?
-for machines (host + 4 workers) run the following command:**
+###### **How to use/set up?**
+
+**for machines (host + 4 workers) run the following command:**
 cd EDA2cw/build\_cluster
 terraform init
 terraform apply
@@ -67,30 +68,70 @@ worker-04 = 10.134.12.32
 
 
 
+###### **Accessing the Web UI and Monitoring:**
+
+(run the following commands in your own machine that has ssh access to my host and workers; keep in mind you need to have "Host condenser" in config or the command will not work)
 
 
-###### **Accessing the Web UI and monitoring:**
+in your config at .ssh 
+**Host condenser**
 
-**(keep in mind you need to have Host condenser in config or might not work)**
+&#x20; **HostName ssh.condenser.arc.ucl.ac.uk**
+
+&#x20; **User cloud-user**
+
+&#x20; **CertificateFile \~/.ssh/<your\_signed\_cert\_file\_name>**
+
+&#x20; **IdentityFile \~/.ssh/<your\_private\_key\_file\_name>**
+
+
+
+###### **How to start job:**
+
+###### **Step 1:**
+
+In your own machine run:
 
 ssh -L 5000:localhost:5000 -L 3000:localhost:3000 -L 9090:localhost:9090 -J condenser almalinux@10.134.12.33
 
 
 
-**The web ui address:**
+###### **Step 2:**
+
+In your web browser put:
 
 http://localhost:5000/
 
-**Grafana address**
+
+
+###### **Step 3:**
+
+In Web UI choose a model \& write a limit for how many image to process, if blank then its going for a full run.
+
+
+
+###### **Monitoring (only works if completed step 1):**
+
+**Grafana:**
 
 http://localhost:3000/d/rYdddlPWk/node-exporter-full?orgId=1\&from=now-24h\&to=now\&refresh=1m
 
-**Prometheus address**
+
+
+**Grafana 24h stress test resource snapshot:**
+http://localhost:3000/dashboard/snapshot/XfiWZsXn74XLpNb8ArG2781LLCsyb4om
+
+
+
+**Prometheus (No custom queries created):**
 
 http://localhost:9090
 
 
 
-**Grafana 24h stress test snapshot:**
-http://localhost:3000/dashboard/snapshot/XfiWZsXn74XLpNb8ArG2781LLCsyb4om
+
+
+###### 
+
+
 
